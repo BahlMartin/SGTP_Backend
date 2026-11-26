@@ -2,12 +2,16 @@
 Serializadores DRF y Esquemas para Tickets Asistenciales y Estudios Asociados.
 """
 from typing import Any, Dict
+from django.core.exceptions import ValidationError as DjangoValidationError
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from app.models.ticket import (
     Ticket,
     TicketEstudios,
+    NotificacionAdmision,
+    EstadoEstudio,
+    OrigenEstudio,
     ClasificacionTriage,
     ConfiguracionSlaTriage,
 )
@@ -15,12 +19,14 @@ from app.schemas.studies import EstudiosSerializer
 from app.schemas.patient import PacienteSerializer
 from app.models.patient import Paciente
 from app.services.patient_service import PatientService
+from app.services.ticket_service import TicketService
 
 
 class TicketEstudiosSerializer(serializers.ModelSerializer):
     estudio_detalle = EstudiosSerializer(source='estudio', read_only=True)
     modificado_por_nombre = serializers.SerializerMethodField()
     asignacion_box_id = serializers.ReadOnlyField(source='asignacion_box.id')
+    estado_etiqueta = serializers.SerializerMethodField()
 
     class Meta:
         model = TicketEstudios
@@ -35,12 +41,32 @@ class TicketEstudiosSerializer(serializers.ModelSerializer):
             'modificado_por_nombre',
             'fecha_hora_modificacion',
             'observaciones',
+            'etiqueta_impresa',
+            'etiqueta_impresa_at',
+            'etiqueta_impresa_por',
+            'estado_etiqueta',
         ]
 
     def get_modificado_por_nombre(self, obj: TicketEstudios) -> str:
         if obj.modificado_por:
             return f"{obj.modificado_por.apellidos}, {obj.modificado_por.nombre}"
         return ""
+
+    def get_estado_etiqueta(self, obj: TicketEstudios) -> str:
+        if obj.estado == EstadoEstudio.CANCELADO:
+            return 'cancelado_box'
+        if obj.etiqueta_impresa:
+            modificado_despues = bool(
+                obj.fecha_hora_modificacion
+                and (not obj.etiqueta_impresa_at or obj.fecha_hora_modificacion > obj.etiqueta_impresa_at)
+            )
+            if not modificado_despues:
+                return 'impresa'
+        if obj.origen == OrigenEstudio.BOX:
+            return 'agregado_box'
+        if obj.fecha_hora_modificacion:
+            return 'modificado_box'
+        return 'pendiente'
 
 
 class TicketCreateSerializer(serializers.ModelSerializer):
@@ -50,6 +76,12 @@ class TicketCreateSerializer(serializers.ModelSerializer):
     a partir de 'paciente_datos' ({ dni, nombre, apellidos, obra_social }).
     """
     num_totem = serializers.CharField(max_length=50, required=False, default='')
+    reservation_token = serializers.CharField(
+        write_only=True,
+        required=False,
+        allow_blank=True,
+        default=''
+    )
     paciente = serializers.PrimaryKeyRelatedField(
         queryset=Paciente.objects.all(),
         required=False,
@@ -72,6 +104,7 @@ class TicketCreateSerializer(serializers.ModelSerializer):
         fields = [
             'id_ticket',
             'num_totem',
+            'reservation_token',
             'paciente',
             'paciente_datos',
             'clasificacion_triage',
@@ -83,7 +116,10 @@ class TicketCreateSerializer(serializers.ModelSerializer):
     def validate(self, attrs: Dict[str, Any]) -> Dict[str, Any]:
         from django.utils import timezone
 
-        # Normalizar o autogenerar número de tótem
+        hoy_local = timezone.localdate()
+        inicio_dia, fin_dia = TicketService.obtener_rango_dia_art(hoy_local)
+
+        # Normalizar o autogenerar número de tótem en ventana local ART
         raw_num_totem = str(attrs.get('num_totem') or '').strip()
         if raw_num_totem:
             import re
@@ -97,9 +133,31 @@ class TicketCreateSerializer(serializers.ModelSerializer):
                 attrs['num_totem'] = raw_num_totem
         else:
             count_hoy = Ticket.objects.filter(
-                fecha_hora_admision__date=timezone.now().date()
+                fecha_hora_admision__range=(inicio_dia, fin_dia),
+                is_deleted=False,
             ).count() + 1
-            attrs['num_totem'] = f"T-{count_hoy:03d}"
+            candidate = f"T-{count_hoy:03d}"
+            while Ticket.objects.filter(
+                fecha_hora_admision__range=(inicio_dia, fin_dia),
+                is_deleted=False,
+                num_totem__iexact=candidate,
+            ).exists():
+                count_hoy += 1
+                candidate = f"T-{count_hoy:03d}"
+            attrs['num_totem'] = candidate
+
+        # Validar unicidad diaria en ventana ART (incluyendo Cancelado) y reservas manuales de otro operador
+        reservation_token = str(attrs.get('reservation_token') or '').strip()
+        try:
+            TicketService.validar_unicidad_diaria_num_totem(
+                num_totem=attrs['num_totem'],
+                reservation_token=reservation_token,
+                fecha_consulta=hoy_local,
+                exclude_ticket_id=self.instance.pk if self.instance else None,
+            )
+        except DjangoValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else {'num_totem': exc.messages}
+            raise serializers.ValidationError(detail, code='duplicate_call_number')
 
         # Resolver o crear paciente si se envió paciente_datos
         paciente = attrs.get('paciente')
@@ -123,6 +181,12 @@ class TicketCreateSerializer(serializers.ModelSerializer):
                     'justificacion_otro': "La justificación médica es obligatoria cuando la clasificación de triage es 'Otro'."
                 })
         return attrs
+
+    def create(self, validated_data: Dict[str, Any]) -> Ticket:
+        validated_data.pop('reservation_token', None)
+        validated_data.pop('estudios_ids', None)
+        validated_data.pop('paciente_datos', None)
+        return super().create(validated_data)
 
 
 class TicketDetailSerializer(serializers.ModelSerializer):
@@ -288,6 +352,60 @@ class ConfiguracionSlaTriageSerializer(serializers.ModelSerializer):
         return value
 
 
+class NotificacionAdmisionSerializer(serializers.ModelSerializer):
+    """
+    Serializador de notificaciones persistidas Box -> Admisión con datos desencriptados del paciente.
+    """
+    ticket_id = serializers.SerializerMethodField()
+    num_totem = serializers.CharField(source='ticket.num_totem', read_only=True)
+    paciente_dni = serializers.SerializerMethodField()
+    paciente_nombre = serializers.SerializerMethodField()
+    paciente_apellido = serializers.SerializerMethodField()
+    actor_nombre = serializers.SerializerMethodField()
+
+    class Meta:
+        model = NotificacionAdmision
+        fields = [
+            'id',
+            'ticket_id',
+            'num_totem',
+            'paciente_dni',
+            'paciente_nombre',
+            'paciente_apellido',
+            'box_numero',
+            'actor_nombre',
+            'cambios',
+            'leida',
+            'leida_at',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_ticket_id(self, obj: NotificacionAdmision) -> str:
+        return str(obj.ticket_id)
+
+    def get_paciente_dni(self, obj: NotificacionAdmision) -> str:
+        paciente = getattr(getattr(obj, 'ticket', None), 'paciente', None)
+        if paciente and paciente.dni is not None:
+            return str(paciente.dni)
+        return ''
+
+    def get_paciente_nombre(self, obj: NotificacionAdmision) -> str:
+        paciente = getattr(getattr(obj, 'ticket', None), 'paciente', None)
+        return str(paciente.nombre or '') if paciente else ''
+
+    def get_paciente_apellido(self, obj: NotificacionAdmision) -> str:
+        paciente = getattr(getattr(obj, 'ticket', None), 'paciente', None)
+        return str(paciente.apellidos or '') if paciente else ''
+
+    def get_actor_nombre(self, obj: NotificacionAdmision) -> str:
+        if obj.actor:
+            if obj.actor.apellidos and obj.actor.nombre:
+                return f"{obj.actor.apellidos}, {obj.actor.nombre}"
+            return obj.actor.nombre or obj.actor.email or ''
+        return ''
+
+
 __all__ = [
     'TicketEstudiosSerializer',
     'TicketCreateSerializer',
@@ -295,4 +413,5 @@ __all__ = [
     'TicketHistorialDetailSerializer',
     'TicketSerializer',
     'ConfiguracionSlaTriageSerializer',
+    'NotificacionAdmisionSerializer',
 ]

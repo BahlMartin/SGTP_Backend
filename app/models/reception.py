@@ -92,3 +92,82 @@ class TurnoRecepcion(models.Model):
     def __str__(self):
         return f"{self.numero_llamado} - DNI: {self.dni} [{self.estado}]"
 
+
+class ReservaNumeroManual(models.Model):
+    """
+    Reserva temporal de un número de llamado manual en Admisión.
+    Evita que el Tótem o un puesto concurrente de Admisión emitan el mismo número
+    mientras un operador está completando el formulario de alta de ticket.
+    """
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+        verbose_name="Identificador Universal de la Reserva"
+    )
+    fecha = models.DateField(
+        db_index=True,
+        verbose_name="Fecha Local (ART) de la Reserva"
+    )
+    prefijo = models.CharField(
+        max_length=10,
+        choices=CategoriaTurnoRecepcion.choices,
+        db_index=True,
+        verbose_name="Prefijo de Categoría (Ext, G, Med, Csl)"
+    )
+    numero_secuencia = models.PositiveIntegerField(
+        verbose_name="Número Secuencial Diario del Prefijo"
+    )
+    numero_llamado = models.CharField(
+        max_length=20,
+        db_index=True,
+        verbose_name="Identificador de Llamado (ej: G-01)"
+    )
+    reservation_token = models.CharField(
+        max_length=64,
+        db_index=True,
+        verbose_name="Token Único de Reserva de Sesión"
+    )
+    operador = models.ForeignKey(
+        'app.Personal',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reservas_manuales',
+        verbose_name="Operador de Admisión"
+    )
+    activa = models.BooleanField(
+        default=True,
+        db_index=True,
+        verbose_name="Reserva Activa"
+    )
+    consumida = models.BooleanField(
+        default=False,
+        verbose_name="Reserva Consumida al Emitir Ticket"
+    )
+    expires_at = models.DateTimeField(
+        db_index=True,
+        verbose_name="Fecha y Hora de Expiración (UTC)"
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+        verbose_name="Fecha y Hora de Creación"
+    )
+    updated_at = models.DateTimeField(
+        auto_now=True,
+        verbose_name="Última Actualización"
+    )
+
+    class Meta:
+        db_table = 'sgtp_reserva_numero_manual'
+        ordering = ['-created_at']
+        verbose_name = 'Reserva de Número Manual'
+        verbose_name_plural = 'Reservas de Números Manuales'
+        indexes = [
+            models.Index(fields=['fecha', 'prefijo', 'activa'], name='idx_res_man_fec_pref_act'),
+            models.Index(fields=['fecha', 'numero_llamado', 'activa'], name='idx_res_man_fec_num_act'),
+        ]
+
+    def __str__(self):
+        return f"{self.numero_llamado} ({self.fecha}) [{'Activa' if self.activa else 'Inactiva'}]"
+

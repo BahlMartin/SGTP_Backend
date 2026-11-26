@@ -1,8 +1,11 @@
 """
 Controlador de Endpoints para Emisión y Gestión de Tickets.
 """
-from django.db import transaction
+import hashlib
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import connection, models, transaction
 from django.urls import path, include
+from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.request import Request
@@ -11,12 +14,15 @@ from rest_framework.routers import DefaultRouter
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import ValidationError
 
-from app.core.permissions import IsJefaRole
+from app.core.permissions import IsAdmisionOrJefa, IsJefaRole
 from app.core.validators import validar_formato_fecha
 from app.models.ticket import (
     Ticket,
     TicketEstudios,
+    NotificacionAdmision,
     EstadoTicket,
+    EstadoEstudio,
+    OrigenEstudio,
 )
 from app.models.user import RolPersonal
 from app.models.studies import Estudios
@@ -24,6 +30,7 @@ from app.schemas.ticket import (
     TicketCreateSerializer,
     TicketDetailSerializer,
     TicketHistorialDetailSerializer,
+    NotificacionAdmisionSerializer,
 )
 from app.services.ticket_service import TicketService
 from app.services.audit_service import AuditService
@@ -35,10 +42,41 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 
 
+def _acquire_daily_totem_lock(fecha_local, num_totem: str) -> None:
+    """Adquiere un advisory lock transaccional diario por número de llamado en PostgreSQL."""
+    if connection.vendor != 'postgresql' or not num_totem:
+        return
+    key_raw = f"sgtp-ticket:{fecha_local.isoformat()}:{num_totem.strip().lower()}"
+    lock_id = int.from_bytes(
+        hashlib.blake2b(key_raw.encode('utf-8'), digest_size=8).digest(),
+        'big',
+        signed=True,
+    )
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [lock_id])
+
+
+def _emitir_ws_grupos(groups, event_name: str, action: str, data: dict) -> None:
+    """Emite un evento WebSocket estructurado hacia los grupos indicados."""
+    channel_layer = get_channel_layer()
+    if not channel_layer:
+        return
+    payload = {
+        'type': 'broadcast_event',
+        'payload': {
+            'event': event_name,
+            'action': action,
+            'data': data,
+        }
+    }
+    for group in groups:
+        async_to_sync(channel_layer.group_send)(group, payload)
+
+
 def notificar_eventos_ticket(ticket_instance, accion='NEW_TICKET'):
     """
     Notifica a varios consumidores (Jefa, Pantallas de Espera, Boxes, Reportes)
-    sobre la creación o cambio de un ticket.
+    sobre la creación o cambio de un ticket sin duplicar mensajes por grupo.
     """
     channel_layer = get_channel_layer()
     if not channel_layer:
@@ -62,17 +100,16 @@ def notificar_eventos_ticket(ticket_instance, accion='NEW_TICKET'):
         }
     }
 
-    # 1. Notificar al panel de la Jefa (Monitor Operativo)
+    # 1. Monitor Operativo (Jefatura)
     async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', payload_ticket)
 
-    # 2. Notificar a las Pantallas de Sala de Espera / Cola Multibox (ambos eventos)
+    # 2. Cola Multibox (un único mensaje consolidado)
     async_to_sync(channel_layer.group_send)('sgtp_queue_live', payload_queue)
-    async_to_sync(channel_layer.group_send)('sgtp_queue_live', payload_ticket)
 
-    # 3. Notificar a los Técnicos / Admisión (Últimos ingresos)
+    # 3. Admisión y Técnicos (Últimos ingresos)
     async_to_sync(channel_layer.group_send)('sgtp_tickets_live', payload_ticket)
 
-    # 4. Notificar a la vista de Reportes (Secretaría / Jefa)
+    # 4. Reportes (Secretaría / Jefa)
     async_to_sync(channel_layer.group_send)('sgtp_reports_live', payload_ticket)
 
 
@@ -97,6 +134,18 @@ class TicketViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset().filter(is_deleted=False)
         if self.action == 'list':
+            fecha_param = self.request.query_params.get('fecha')
+            if fecha_param:
+                fecha_limpia = fecha_param.strip()
+                fecha_obj = (
+                    timezone.localdate()
+                    if fecha_limpia.lower() == 'hoy'
+                    else validar_formato_fecha(fecha_limpia)
+                )
+                if fecha_obj:
+                    inicio_dia, fin_dia = TicketService.obtener_rango_dia_art(fecha_obj)
+                    qs = qs.filter(fecha_hora_admision__range=(inicio_dia, fin_dia))
+
             por_atender = self.request.query_params.get('por_atender')
             es_rol_box = getattr(self.request.user, 'rol', None) == RolPersonal.BOX
             if por_atender in ('true', '1', 'True') or es_rol_box:
@@ -107,11 +156,30 @@ class TicketViewSet(viewsets.ModelViewSet):
                     estados = [e.strip() for e in estado_param.split(',') if e.strip()]
                     if estados:
                         qs = qs.filter(estado__in=estados)
+
+            all_today = self.request.query_params.get('all_today')
+            if all_today in ('true', '1', 'True') and fecha_param:
+                qs = qs.order_by('-fecha_hora_admision', '-id_ticket')
         return qs
+
+    def list(self, request: Request, *args, **kwargs) -> Response:
+        fecha_param = request.query_params.get('fecha')
+        all_today = request.query_params.get('all_today')
+        if fecha_param and all_today in ('true', '1', 'True'):
+            queryset = self.filter_queryset(self.get_queryset())
+            serializer = self.get_serializer(queryset, many=True)
+            return Response(serializer.data)
+        return super().list(request, *args, **kwargs)
 
     def get_permissions(self):
         if self.action in ['rendimiento_personal', 'resumen_estudios', 'tickets_por_personal']:
             return [IsAuthenticated(), IsJefaRole()]
+        if self.action in [
+            'notificaciones_estudios',
+            'marcar_todas_notificaciones_leidas',
+            'marcar_etiquetas_impresas',
+        ]:
+            return [IsAuthenticated(), IsAdmisionOrJefa()]
         return super().get_permissions()
 
     def get_serializer_class(self):
@@ -133,6 +201,21 @@ class TicketViewSet(viewsets.ModelViewSet):
             })
 
         estudios_ids = serializer.validated_data.pop('estudios_ids', [])
+        reservation_token = str(serializer.validated_data.pop('reservation_token', '') or '').strip()
+        num_totem = serializer.validated_data.get('num_totem', '')
+        hoy_local = timezone.localdate()
+
+        _acquire_daily_totem_lock(hoy_local, num_totem)
+        try:
+            TicketService.validar_unicidad_diaria_num_totem(
+                num_totem=num_totem,
+                reservation_token=reservation_token,
+                fecha_consulta=hoy_local,
+            )
+        except DjangoValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else {'num_totem': exc.messages}
+            raise ValidationError(detail, code='duplicate_call_number')
+
         ticket = serializer.save(personal_admision=self.request.user)
 
         # Asociar estudios seleccionados
@@ -141,22 +224,23 @@ class TicketViewSet(viewsets.ModelViewSet):
             for estudio in estudios_queryset:
                 TicketEstudios.objects.create(ticket=ticket, estudio=estudio)
 
-
-
-
-
+        # Consumir reserva manual si corresponde y finalizar turno de recepción atómicamente
+        ReceptionService.consumir_reserva_manual(ticket.num_totem, reservation_token)
+        paciente_obj = getattr(ticket, 'paciente', None)
+        paciente_dni = getattr(paciente_obj, 'dni', None)
+        ReceptionService.finalizar_por_numero(numero_llamado=ticket.num_totem, dni=paciente_dni)
 
     def create(self, request: Request, *args, **kwargs) -> Response:
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        ticket = serializer.instance
+        with transaction.atomic():
+            serializer = self.get_serializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            self.perform_create(serializer)
+            ticket = serializer.instance
 
         # Notificar al WebSocket la creación del ticket (Cola, Boxes, Jefatura y Reportes)
         notificar_eventos_ticket(ticket, 'NEW_TICKET')
         paciente_obj = getattr(ticket, 'paciente', None)
         paciente_dni = getattr(paciente_obj, 'dni', None)
-        ReceptionService.finalizar_por_numero(numero_llamado=ticket.num_totem, dni=paciente_dni)
 
         dni_str = str(paciente_dni or '').strip() or '—'
         afiliado_str = str(getattr(paciente_obj, 'num_obra_social', '') or '').strip() or 'Sin N°'
@@ -199,6 +283,17 @@ class TicketViewSet(viewsets.ModelViewSet):
             datos=request.data
         )
 
+        ticket_data = TicketDetailSerializer(ticket_modificado).data
+        _emitir_ws_grupos(
+            ('sgtp_tickets_live',),
+            'TICKET_UPDATED',
+            'TICKET_UPDATED',
+            {
+                'ticket_id': str(ticket_modificado.id_ticket),
+                'ticket': ticket_data,
+            },
+        )
+
         AuditService.registrar_evento(
             accion=AccionAuditoria.TICKET_EDITADO,
             usuario=request.user,
@@ -213,7 +308,168 @@ class TicketViewSet(viewsets.ModelViewSet):
             request=request
         )
 
-        return Response(TicketDetailSerializer(ticket_modificado).data, status=status.HTTP_200_OK)
+        return Response(ticket_data, status=status.HTTP_200_OK)
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='notificaciones-estudios',
+        permission_classes=[IsAuthenticated, IsAdmisionOrJefa],
+    )
+    def notificaciones_estudios(self, request: Request) -> Response:
+        """
+        Retorna notificaciones persistidas Box -> Admisión priorizando no leídas
+        y las del día actual (máximo 50).
+        """
+        unread_count = NotificacionAdmision.objects.filter(leida=False).count()
+        unread_list = list(
+            NotificacionAdmision.objects.filter(leida=False)
+            .select_related('ticket__paciente', 'actor')
+            .order_by('-created_at')[:50]
+        )
+        restante = max(0, 50 - len(unread_list))
+        leidas_hoy = []
+        if restante > 0:
+            inicio_hoy, fin_hoy = TicketService.obtener_rango_dia_art(timezone.localdate())
+            leidas_hoy = list(
+                NotificacionAdmision.objects.filter(
+                    leida=True,
+                    created_at__range=(inicio_hoy, fin_hoy),
+                )
+                .select_related('ticket__paciente', 'actor')
+                .order_by('-created_at')[:restante]
+            )
+
+        notifs = unread_list + leidas_hoy
+        return Response(
+            {
+                'results': NotificacionAdmisionSerializer(notifs, many=True).data,
+                'unread_count': unread_count,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='notificaciones-estudios/marcar-todas-leidas',
+        permission_classes=[IsAuthenticated, IsAdmisionOrJefa],
+    )
+    def marcar_todas_notificaciones_leidas(self, request: Request) -> Response:
+        """Marca todas las notificaciones de estudios pendientes como leídas y sincroniza por WS."""
+        ahora = timezone.now()
+        marked_count = NotificacionAdmision.objects.filter(leida=False).update(
+            leida=True,
+            leida_at=ahora,
+            leida_por=request.user,
+        )
+        _emitir_ws_grupos(
+            ('sgtp_tickets_live',),
+            'NOTIFICATIONS_ALL_READ',
+            'NOTIFICATIONS_ALL_READ',
+            {
+                'marked_count': marked_count,
+                'unread_count': 0,
+            },
+        )
+        return Response({'marked_count': marked_count}, status=status.HTTP_200_OK)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='marcar-etiquetas-impresas',
+        permission_classes=[IsAuthenticated, IsAdmisionOrJefa],
+    )
+    def marcar_etiquetas_impresas(self, request: Request, pk: str = None) -> Response:
+        """
+        Registra en BD las etiquetas impresas de un ticket, auto-marca como leídas
+        sus notificaciones asociadas si ya no quedan etiquetas pendientes/modificadas,
+        y emite sincronización en tiempo real a Admisión.
+        """
+        raw_ids = request.data.get('study_ids') if isinstance(request.data, dict) else None
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise ValidationError({'study_ids': 'Debe proporcionar una lista no vacía de IDs de estudios del ticket.'})
+
+        try:
+            study_ids = [int(sid) for sid in raw_ids]
+        except (TypeError, ValueError):
+            raise ValidationError({'study_ids': 'Los IDs de estudios deben ser enteros válidos.'})
+
+        ahora = timezone.now()
+        with transaction.atomic():
+            ticket = Ticket.objects.select_for_update().get(pk=self.get_object().pk, is_deleted=False)
+            estudios_a_marcar = list(
+                TicketEstudios.objects.select_for_update()
+                .filter(ticket=ticket, id__in=study_ids)
+                .exclude(estado=EstadoEstudio.CANCELADO)
+            )
+            marked_study_ids = []
+            for te in estudios_a_marcar:
+                te.etiqueta_impresa = True
+                te.etiqueta_impresa_at = ahora
+                te.etiqueta_impresa_por = request.user
+                te.save(update_fields=['etiqueta_impresa', 'etiqueta_impresa_at', 'etiqueta_impresa_por'])
+                marked_study_ids.append(te.id)
+
+            quedan_pendientes_totales = ticket.estudios.exclude(
+                estado=EstadoEstudio.CANCELADO
+            ).filter(etiqueta_impresa=False).exists()
+            quedan_modificados_pendientes = ticket.estudios.exclude(
+                estado=EstadoEstudio.CANCELADO
+            ).filter(
+                models.Q(origen=OrigenEstudio.BOX) | models.Q(fecha_hora_modificacion__isnull=False),
+                etiqueta_impresa=False,
+            ).exists()
+
+            notifications_marked_read = []
+            if not quedan_pendientes_totales or not quedan_modificados_pendientes:
+                notifs_pendientes = list(
+                    NotificacionAdmision.objects.select_for_update()
+                    .filter(ticket=ticket, leida=False)
+                )
+                if notifs_pendientes:
+                    notifications_marked_read = [n.id for n in notifs_pendientes]
+                    NotificacionAdmision.objects.filter(id__in=notifications_marked_read).update(
+                        leida=True,
+                        leida_at=ahora,
+                        leida_por=request.user,
+                    )
+
+        ticket_refreshed = self.get_queryset().get(pk=ticket.pk)
+        ticket_data = TicketHistorialDetailSerializer(ticket_refreshed).data
+
+        _emitir_ws_grupos(
+            ('sgtp_tickets_live',),
+            'TICKET_LABELS_PRINTED',
+            'TICKET_LABELS_PRINTED',
+            {
+                'ticket_id': str(ticket_refreshed.id_ticket),
+                'marked_study_ids': marked_study_ids,
+                'notifications_marked_read': notifications_marked_read,
+                'ticket': ticket_data,
+            },
+        )
+        if notifications_marked_read:
+            unread_count = NotificacionAdmision.objects.filter(leida=False).count()
+            _emitir_ws_grupos(
+                ('sgtp_tickets_live',),
+                'NOTIFICATION_READ',
+                'NOTIFICATION_READ',
+                {
+                    'ticket_id': str(ticket_refreshed.id_ticket),
+                    'notification_ids': notifications_marked_read,
+                    'unread_count': unread_count,
+                },
+            )
+
+        return Response(
+            {
+                'ticket': ticket_data,
+                'marked_study_ids': marked_study_ids,
+                'notifications_marked_read': notifications_marked_read,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     def perform_destroy(self, instance: Ticket) -> None:
         """Borrado lógico asistencial."""

@@ -3,6 +3,7 @@ Controlador de Endpoints para Gestión y Operativa de Boxes de Atención.
 """
 from django.urls import path, include
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
@@ -27,7 +28,11 @@ from app.schemas.box import (
     CerrarAtencionSerializer,
     ModificarEstudiosBoxSerializer,
 )
-from app.schemas.ticket import TicketDetailSerializer, TicketHistorialDetailSerializer
+from app.schemas.ticket import (
+    TicketDetailSerializer,
+    TicketHistorialDetailSerializer,
+    NotificacionAdmisionSerializer,
+)
 from app.models.ticket import Ticket
 from app.services.triage_service import TriageService
 from app.services.audit_service import AuditService
@@ -210,23 +215,40 @@ class BoxViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_200_OK
             )
 
-        # Notificamos a la cola de espera y al monitor de jefatura que este ticket ya fue llamado
+        # Notificamos a la cola de espera, tickets y monitor de jefatura que este ticket ya fue llamado
         channel_layer = get_channel_layer()
-        llamado_payload = {
-            'type': 'broadcast_event',
-            'payload': {
-                'event': 'TICKET_LLAMADO',
-                'action': 'TICKET_LLAMADO',
-                'data': {
-                    'ticket_id': str(ticket.id_ticket),
-                    'box_numero': box.numero,
-                    'llamado': ticket.num_totem,
-                    'ticket': TicketDetailSerializer(ticket).data
+        ticket_serialized = TicketDetailSerializer(ticket).data
+        if channel_layer:
+            llamado_payload = {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'TICKET_LLAMADO',
+                    'action': 'TICKET_LLAMADO',
+                    'data': {
+                        'ticket_id': str(ticket.id_ticket),
+                        'box_numero': box.numero,
+                        'llamado': ticket.num_totem,
+                        'ticket': ticket_serialized
+                    }
                 }
             }
-        }
-        async_to_sync(channel_layer.group_send)('sgtp_queue_live', llamado_payload)
-        async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', llamado_payload)
+            async_to_sync(channel_layer.group_send)('sgtp_queue_live', llamado_payload)
+            async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', llamado_payload)
+
+            ticket_updated_payload = {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'TICKET_UPDATED',
+                    'action': 'TICKET_LLAMADO',
+                    'data': {
+                        'ticket_id': str(ticket.id_ticket),
+                        'box_numero': box.numero,
+                        'llamado': ticket.num_totem,
+                        'ticket': ticket_serialized
+                    }
+                }
+            }
+            async_to_sync(channel_layer.group_send)('sgtp_tickets_live', ticket_updated_payload)
 
         # Notificamos a boxes y monitoreo que el box ahora está en atención
         box.refresh_from_db()
@@ -278,15 +300,66 @@ class BoxViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
 
         try:
-            ticket = TriageService.modificar_estudios_atencion(
+            resultado = TriageService.modificar_estudios_atencion(
                 box_id=box.id,
                 personal=request.user,
                 cancelar_estudios=serializer.validated_data.get('cancelar_estudios', []),
                 agregar_estudios=serializer.validated_data.get('agregar_estudios', []),
+                include_notification=True,
             )
         except DjangoValidationError as e:
             detail_msg = e.messages[0] if hasattr(e, 'messages') and e.messages else str(e)
             return Response({"detail": detail_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        ticket = resultado['ticket']
+        notif = resultado.get('notificacion')
+        cambios = resultado.get('cambios', [])
+
+        ticket = (
+            Ticket.objects.select_related('paciente', 'personal_admision', 'box_actual')
+            .prefetch_related(
+                'estudios__estudio',
+                'asignaciones_historial__personal',
+                'asignaciones_historial__box',
+            )
+            .get(pk=ticket.pk)
+        )
+
+        notif_data = NotificacionAdmisionSerializer(notif).data if notif else None
+
+        if notif:
+            channel_layer = get_channel_layer()
+            if channel_layer:
+                paciente = getattr(ticket, 'paciente', None)
+                actor_nombre = (
+                    f"{request.user.apellidos}, {request.user.nombre}".strip(', ')
+                    if getattr(request.user, 'apellidos', None) or getattr(request.user, 'nombre', None)
+                    else getattr(request.user, 'email', '')
+                )
+                ws_data = {
+                    'ticket_id': str(ticket.id_ticket),
+                    'num_totem': ticket.num_totem,
+                    'paciente_dni': str(paciente.dni) if paciente and paciente.dni is not None else '',
+                    'paciente_nombre': str(paciente.nombre or '') if paciente else '',
+                    'paciente_apellido': str(paciente.apellidos or '') if paciente else '',
+                    'box_numero': box.numero,
+                    'actor': actor_nombre,
+                    'timestamp': notif.created_at.isoformat() if notif.created_at else timezone.now().isoformat(),
+                    'cambios': cambios,
+                    'notificacion': notif_data,
+                }
+                ws_payload = {
+                    'type': 'broadcast_event',
+                    'payload': {
+                        'event': 'ESTUDIOS_MODIFICADOS',
+                        'action': 'ESTUDIOS_MODIFICADOS',
+                        'data': ws_data,
+                        **ws_data,
+                    }
+                }
+                async_to_sync(channel_layer.group_send)('sgtp_tickets_live', ws_payload)
+                async_to_sync(channel_layer.group_send)('sgtp_lab_live', ws_payload)
+                async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', ws_payload)
 
         AuditService.registrar_evento(
             accion=AccionAuditoria.ESTUDIOS_MODIFICADOS,
@@ -308,6 +381,7 @@ class BoxViewSet(viewsets.ModelViewSet):
             {
                 "mensaje": f"Estudios del ticket actualizados correctamente en Box {box.numero}.",
                 "ticket": TicketDetailSerializer(ticket).data,
+                "notificacion": notif_data,
             },
             status=status.HTTP_200_OK
         )
@@ -390,6 +464,26 @@ class BoxViewSet(viewsets.ModelViewSet):
         )
 
         ticket_data = TicketHistorialDetailSerializer(ticket_instancia).data if ticket_instancia else None
+
+        if ticket_instancia:
+            channel_layer = get_channel_layer()
+            if channel_layer:
+                cerrar_action = 'TICKET_CANCELLED' if es_cancelado else 'TICKET_FINISHED'
+                cerrar_payload = {
+                    'type': 'broadcast_event',
+                    'payload': {
+                        'event': 'TICKET_UPDATED',
+                        'action': cerrar_action,
+                        'data': {
+                            'ticket_id': str(ticket_instancia.id_ticket),
+                            'box_numero': box.numero,
+                            'estado': ticket_instancia.estado,
+                            'ticket': ticket_data,
+                        }
+                    }
+                }
+                async_to_sync(channel_layer.group_send)('sgtp_tickets_live', cerrar_payload)
+                async_to_sync(channel_layer.group_send)('sgtp_queue_live', cerrar_payload)
 
         return Response(
             {

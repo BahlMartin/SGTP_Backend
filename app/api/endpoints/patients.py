@@ -15,16 +15,38 @@ from app.schemas.patient import PacienteSerializer
 from app.schemas.ticket import TicketHistorialDetailSerializer
 from app.core.permissions import IsAdmisionOrJefa, IsSecretariaOrJefa
 from app.services.audit_service import AuditService
+from app.services.patient_service import PatientService
 
 
 class PacienteViewSet(viewsets.ModelViewSet):
     """
     CRUD de Pacientes.
-    Implementa borrado lógico (Soft-Delete) y búsqueda rápida por DNI.
+    Implementa borrado lógico (Soft-Delete) y búsqueda rápida por DNI y N° de Afiliado.
     """
     queryset = Paciente.objects.all().order_by('dni')
     serializer_class = PacienteSerializer
     permission_classes = [IsAuthenticated, IsAdmisionOrJefa]
+
+    def list(self, request: Request, *args, **kwargs) -> Response:
+        search = request.query_params.get('search')
+        if search is not None and search.strip():
+            scope = request.query_params.get('scope', 'all')
+            exact_raw = str(request.query_params.get('exact', 'false')).strip().lower()
+            exact = exact_raw in ('true', '1', 'yes', 'si')
+            limit = request.query_params.get('limit', 20)
+            pacientes = PatientService.buscar_pacientes(
+                query=search,
+                scope=scope,
+                exact=exact,
+                limit=limit,
+            )
+            page = self.paginate_queryset(pacientes)
+            if page is not None:
+                serializer = self.get_serializer(page, many=True)
+                return self.get_paginated_response(serializer.data)
+            serializer = self.get_serializer(pacientes, many=True)
+            return Response(serializer.data, status=status.HTTP_200_OK)
+        return super().list(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         paciente = serializer.save()
@@ -59,6 +81,38 @@ class PacienteViewSet(viewsets.ModelViewSet):
     def perform_destroy(self, instance: Paciente) -> None:
         """Aplica borrado lógico en lugar de borrado físico destructivo."""
         instance.delete()
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='buscar',
+        permission_classes=[IsAuthenticated, IsAdmisionOrJefa | IsSecretariaOrJefa]
+    )
+    def buscar(self, request: Request) -> Response:
+        """
+        Búsqueda unificada GET de pacientes por DNI y/o N° de afiliado.
+        Siempre retorna HTTP 200 con { results, count } (nunca 404).
+        """
+        q = request.query_params.get('q', '')
+        scope = request.query_params.get('scope', 'all')
+        exact_raw = str(request.query_params.get('exact', 'false')).strip().lower()
+        exact = exact_raw in ('true', '1', 'yes', 'si')
+        limit = request.query_params.get('limit', 20)
+
+        pacientes = PatientService.buscar_pacientes(
+            query=q,
+            scope=scope,
+            exact=exact,
+            limit=limit,
+        )
+        serializer = PacienteSerializer(pacientes, many=True)
+        return Response(
+            {
+                'results': serializer.data,
+                'count': len(serializer.data),
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @action(
         detail=False,

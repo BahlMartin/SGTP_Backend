@@ -19,6 +19,7 @@ from app.models.box import (
 from app.models.ticket import (
     Ticket,
     TicketEstudios,
+    NotificacionAdmision,
     OrigenEstudio,
     EstadoEstudio,
     EstadoTicket,
@@ -273,11 +274,13 @@ class TriageService:
         personal: Personal,
         cancelar_estudios: Optional[list] = None,
         agregar_estudios: Optional[list] = None,
-    ) -> Ticket:
+        include_notification: bool = False,
+    ) -> Union[Ticket, Dict[str, Any]]:
         """
         Modifica los estudios asignados a un ticket durante la atención en Box:
         - Cancela estudios cargados por error registrando motivo, técnico y sesión en AsignacionesBox.
-        - Agrega estudios solicitados en la orden física con origen='box'.
+        - Agrega o reactiva estudios solicitados en la orden física con origen='box' y resetea tracking de etiqueta.
+        - Crea NotificacionAdmision persistida si hubo cambios efectivos.
         - Garantiza que el ticket conserve al menos un estudio activo.
         - Requiere que el Box esté 'En atencion' y el usuario sea el técnico a cargo o Jefa/Admin.
         """
@@ -317,6 +320,7 @@ class TriageService:
 
         ticket = Ticket.objects.select_for_update().get(pk=asignacion.ticket.pk, is_deleted=False)
         ahora = timezone.now()
+        cambios = []
 
         # 1. Procesar cancelaciones
         for item in cancelar_estudios:
@@ -328,6 +332,7 @@ class TriageService:
 
             ticket_estudio = (
                 TicketEstudios.objects.select_for_update()
+                .select_related('estudio')
                 .filter(ticket=ticket, estudio_id=estudio_id)
                 .exclude(estado=EstadoEstudio.CANCELADO)
                 .first()
@@ -348,6 +353,12 @@ class TriageService:
                         'fecha_hora_modificacion',
                     ]
                 )
+                cambios.append({
+                    'accion': 'cancelado',
+                    'estudio_id': ticket_estudio.estudio_id,
+                    'estudio_nombre': ticket_estudio.estudio.nombre,
+                    'motivo': motivo,
+                })
 
         # 2. Procesar adiciones
         for item in agregar_estudios:
@@ -369,23 +380,36 @@ class TriageService:
             )
 
             if ticket_estudio_existente:
-                # Si ya existía pero estaba cancelado, reactivarlo
-                ticket_estudio_existente.estado = EstadoEstudio.SOLICITADO
-                ticket_estudio_existente.origen = OrigenEstudio.BOX
-                ticket_estudio_existente.asignacion_box = asignacion
-                ticket_estudio_existente.modificado_por = personal
-                ticket_estudio_existente.motivo_modificacion = motivo
-                ticket_estudio_existente.fecha_hora_modificacion = ahora
-                ticket_estudio_existente.save(
-                    update_fields=[
-                        'estado',
-                        'origen',
-                        'asignacion_box',
-                        'modificado_por',
-                        'motivo_modificacion',
-                        'fecha_hora_modificacion',
-                    ]
-                )
+                # Si existía cancelado, reactivarlo y resetear estado de impresión de etiqueta
+                if ticket_estudio_existente.estado == EstadoEstudio.CANCELADO:
+                    ticket_estudio_existente.estado = EstadoEstudio.SOLICITADO
+                    ticket_estudio_existente.origen = OrigenEstudio.BOX
+                    ticket_estudio_existente.asignacion_box = asignacion
+                    ticket_estudio_existente.modificado_por = personal
+                    ticket_estudio_existente.motivo_modificacion = motivo
+                    ticket_estudio_existente.fecha_hora_modificacion = ahora
+                    ticket_estudio_existente.etiqueta_impresa = False
+                    ticket_estudio_existente.etiqueta_impresa_at = None
+                    ticket_estudio_existente.etiqueta_impresa_por = None
+                    ticket_estudio_existente.save(
+                        update_fields=[
+                            'estado',
+                            'origen',
+                            'asignacion_box',
+                            'modificado_por',
+                            'motivo_modificacion',
+                            'fecha_hora_modificacion',
+                            'etiqueta_impresa',
+                            'etiqueta_impresa_at',
+                            'etiqueta_impresa_por',
+                        ]
+                    )
+                    cambios.append({
+                        'accion': 'reactivado',
+                        'estudio_id': estudio.id,
+                        'estudio_nombre': estudio.nombre,
+                        'motivo': motivo,
+                    })
             else:
                 TicketEstudios.objects.create(
                     ticket=ticket,
@@ -396,7 +420,16 @@ class TriageService:
                     modificado_por=personal,
                     motivo_modificacion=motivo,
                     fecha_hora_modificacion=ahora,
+                    etiqueta_impresa=False,
+                    etiqueta_impresa_at=None,
+                    etiqueta_impresa_por=None,
                 )
+                cambios.append({
+                    'accion': 'agregado',
+                    'estudio_id': estudio.id,
+                    'estudio_nombre': estudio.nombre,
+                    'motivo': motivo,
+                })
 
         # 3. Validación de integridad: el ticket debe tener al menos un estudio activo
         estudios_activos_count = (
@@ -407,6 +440,26 @@ class TriageService:
                 "Operación rechazada: El ticket debe conservar al menos un estudio clínico activo. "
                 "Si la orden médica debe anularse en su totalidad, cancele la atención del box."
             )
+
+        notif = None
+        if cambios:
+            notif = NotificacionAdmision.objects.create(
+                ticket=ticket,
+                tipo='ESTUDIOS_MODIFICADOS',
+                box_numero=box.numero,
+                actor=personal,
+                cambios=cambios,
+            )
+
+        ticket._ultima_notificacion = notif
+        ticket._ultimos_cambios = cambios
+
+        if include_notification:
+            return {
+                'ticket': ticket,
+                'notificacion': notif,
+                'cambios': cambios,
+            }
 
         return ticket
 

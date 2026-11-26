@@ -193,7 +193,24 @@ class TicketEstudios(models.Model):
         blank=True,
         default='',
         verbose_name="Observaciones Específicas"
-    )    
+    )
+    etiqueta_impresa = models.BooleanField(
+        default=False,
+        verbose_name="Etiqueta Impresa"
+    )
+    etiqueta_impresa_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="Fecha y Hora de Impresión de Etiqueta (UTC)"
+    )
+    etiqueta_impresa_por = models.ForeignKey(
+        Personal,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='etiquetas_estudios_impresas',
+        verbose_name="Personal que imprimió la etiqueta"
+    )
 
     class Meta:
         db_table = 'sgtp_ticket_estudios'
@@ -205,9 +222,81 @@ class TicketEstudios(models.Model):
         return f"Ticket {self.ticket.num_totem} -> {self.estudio.nombre} ({self.estado})"
 
 
+class NotificacionAdmision(models.Model):
+    """
+    Notificación persistida Box -> Admisión ante modificaciones de estudios en atención.
+    Permite sincronización multi-puesto en tiempo real y trazabilidad de lectura.
+    """
+    id = models.AutoField(primary_key=True)
+    ticket = models.ForeignKey(
+        Ticket,
+        on_delete=models.CASCADE,
+        related_name='notificaciones_admision',
+        verbose_name="Ticket Asociado"
+    )
+    tipo = models.CharField(
+        max_length=40,
+        default='ESTUDIOS_MODIFICADOS',
+        verbose_name="Tipo de Notificación"
+    )
+    box_numero = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        verbose_name="Número de Box"
+    )
+    actor = models.ForeignKey(
+        Personal,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='notificaciones_generadas',
+        verbose_name="Personal que generó la notificación"
+    )
+    cambios = models.JSONField(
+        default=list,
+        verbose_name="Detalle de cambios de estudios"
+    )
+    leida = models.BooleanField(
+        default=False,
+        db_index=True,
+        verbose_name="Notificación Leída"
+    )
+    leida_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="Fecha y Hora de Lectura (UTC)"
+    )
+    leida_por = models.ForeignKey(
+        Personal,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='notificaciones_leidas',
+        verbose_name="Personal que marcó como leída"
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+        db_index=True,
+        verbose_name="Fecha y Hora de Creación (UTC)"
+    )
+
+    class Meta:
+        db_table = 'sgtp_notificacion_admision'
+        verbose_name = 'Notificación de Admisión'
+        verbose_name_plural = 'Notificaciones de Admisión'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['leida', '-created_at']),
+        ]
+
+    def __str__(self) -> str:
+        return f"Notif {self.tipo} Ticket {self.ticket.num_totem} (leida={self.leida})"
+
+
 # Registro de auditoría
 auditlog.register(Ticket)
 auditlog.register(TicketEstudios)
+auditlog.register(NotificacionAdmision)
 
 
 class ConfiguracionSlaTriage(models.Model):
@@ -298,5 +387,6 @@ __all__ = [
     'EstadoEstudio',
     'Ticket',
     'TicketEstudios',
+    'NotificacionAdmision',
     'ConfiguracionSlaTriage',
 ]

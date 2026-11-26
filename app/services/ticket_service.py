@@ -2,7 +2,7 @@
 Servicio de ciclo de vida e integridad de Tickets Asistenciales.
 Aplica la regla de inmutabilidad estricta tras 24 horas y exclusividad para el rol 'Jefa'.
 """
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Tuple
 from datetime import timedelta, datetime, date, time
 from django.db import transaction
 from django.db.models import Count
@@ -21,6 +21,77 @@ class TicketService:
     """
 
     VENTANA_MAXIMA_EDICION = timedelta(hours=24)
+
+    @classmethod
+    def obtener_rango_dia_art(cls, fecha_consulta: Optional[date] = None) -> Tuple[datetime, datetime]:
+        """Retorna (inicio_dia, fin_dia) aware en la zona horaria local (ART)."""
+        fecha = fecha_consulta or timezone.localdate()
+        tz = timezone.get_current_timezone()
+        inicio_dia = timezone.make_aware(datetime.combine(fecha, time.min), tz)
+        fin_dia = timezone.make_aware(datetime.combine(fecha, time.max), tz)
+        return inicio_dia, fin_dia
+
+    @classmethod
+    def validar_unicidad_diaria_num_totem(
+        cls,
+        num_totem: str,
+        reservation_token: Optional[str] = None,
+        fecha_consulta: Optional[date] = None,
+        exclude_ticket_id: Optional[Any] = None,
+    ) -> None:
+        """
+        Valida unicidad diaria de num_totem en ventana local ART (00:00-23:59),
+        incluyendo tickets en estado Cancelado, y verifica que no exista una reserva
+        manual activa perteneciente a otro reservation_token.
+        """
+        clean_totem = str(num_totem or '').strip()
+        if not clean_totem:
+            return
+
+        fecha_local = fecha_consulta or timezone.localdate()
+        inicio_dia, fin_dia = cls.obtener_rango_dia_art(fecha_local)
+
+        tickets_qs = Ticket.objects.filter(
+            fecha_hora_admision__range=(inicio_dia, fin_dia),
+            is_deleted=False,
+            num_totem__iexact=clean_totem,
+        )
+        if exclude_ticket_id:
+            tickets_qs = tickets_qs.exclude(pk=exclude_ticket_id)
+
+        if tickets_qs.exists():
+            raise ValidationError(
+                {
+                    'num_totem': (
+                        f'El número de llamado {clean_totem} ya fue utilizado hoy. '
+                        'Ingrese otro número para evitar duplicar el ticket.'
+                    )
+                },
+                code='duplicate_call_number',
+            )
+
+        from app.models.reception import ReservaNumeroManual
+        ahora = timezone.now()
+        reservas_qs = ReservaNumeroManual.objects.filter(
+            fecha=fecha_local,
+            numero_llamado__iexact=clean_totem,
+            activa=True,
+            expires_at__gt=ahora,
+        )
+        token_limpio = str(reservation_token or '').strip()
+        if token_limpio:
+            reservas_qs = reservas_qs.exclude(reservation_token=token_limpio)
+
+        if reservas_qs.exists():
+            raise ValidationError(
+                {
+                    'num_totem': (
+                        f'El número de llamado {clean_totem} ya fue utilizado hoy. '
+                        'Ingrese otro número para evitar duplicar el ticket.'
+                    )
+                },
+                code='duplicate_call_number',
+            )
 
     @classmethod
     def validar_ventana_modificacion(cls, ticket: Ticket, usuario: Personal) -> None:
@@ -83,10 +154,9 @@ class TicketService:
         - Para Box/Técnicos: cuenta pacientes atendidos finalizados.
         """
         if not fecha_consulta:
-            fecha_consulta = timezone.now().date()
+            fecha_consulta = timezone.localdate()
 
-        inicio_dia = timezone.make_aware(datetime.combine(fecha_consulta, time.min))
-        fin_dia = timezone.make_aware(datetime.combine(fecha_consulta, time.max))
+        inicio_dia, fin_dia = cls.obtener_rango_dia_art(fecha_consulta)
 
         # 1. Conteo de tickets emitidos por operador de admisión en la jornada
         tickets_por_admision = dict(
@@ -165,10 +235,9 @@ class TicketService:
         Permite filtrar por búsqueda de estudio específico y limitar a Top N.
         """
         if not fecha_consulta:
-            fecha_consulta = timezone.now().date()
+            fecha_consulta = timezone.localdate()
 
-        inicio_dia = timezone.make_aware(datetime.combine(fecha_consulta, time.min))
-        fin_dia = timezone.make_aware(datetime.combine(fecha_consulta, time.max))
+        inicio_dia, fin_dia = cls.obtener_rango_dia_art(fecha_consulta)
 
         qs = TicketEstudios.objects.filter(
             ticket__fecha_hora_admision__range=(inicio_dia, fin_dia),
@@ -240,8 +309,7 @@ class TicketService:
         inicio_dia = None
         fin_dia = None
         if fecha_consulta:
-            inicio_dia = timezone.make_aware(datetime.combine(fecha_consulta, time.min))
-            fin_dia = timezone.make_aware(datetime.combine(fecha_consulta, time.max))
+            inicio_dia, fin_dia = cls.obtener_rango_dia_art(fecha_consulta)
 
         if es_admision:
             tickets_qs = (

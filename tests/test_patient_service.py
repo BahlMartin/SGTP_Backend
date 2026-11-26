@@ -90,22 +90,28 @@ class PatientServiceTestCase(TestCase):
         self.assertEqual(nuevo.num_obra_social, 'SWISS-445566')
 
     def test_pacientes_particulares_sin_afiliado_no_colisionan(self):
-        """Verifica que pacientes particulares con afiliado vacío no se bloqueen entre sí."""
-        p1 = PatientService.resolver_o_crear_paciente_para_ticket({
-            'dni': 11112222,
-            'num_obra_social': '',
-            'nombre': 'Ana',
-            'apellidos': 'Ruiz',
-            'obra_social': 'Particular'
-        })
-        p2 = PatientService.resolver_o_crear_paciente_para_ticket({
-            'dni': 33334444,
-            'num_obra_social': '',
-            'nombre': 'Esteban',
-            'apellidos': 'Quito',
-            'obra_social': 'Particular'
-        })
-        self.assertNotEqual(p1.id_paciente, p2.id_paciente)
+        """Regla obligatoria: no existen pacientes particulares sin N° de afiliado (vacío o espacios lanza ValidationError)."""
+        from app.schemas.patient import PacienteSerializer
+
+        for valor_invalido in ('', '   '):
+            with self.assertRaises(ValidationError):
+                PatientService.resolver_o_crear_paciente_para_ticket({
+                    'dni': 11112222,
+                    'num_obra_social': valor_invalido,
+                    'nombre': 'Ana',
+                    'apellidos': 'Ruiz',
+                    'obra_social': 'OSDE'
+                })
+
+            serializer = PacienteSerializer(data={
+                'dni': 33334444,
+                'num_obra_social': valor_invalido,
+                'nombre': 'Esteban',
+                'apellidos': 'Quito',
+                'obra_social': 'OSDE'
+            })
+            self.assertFalse(serializer.is_valid())
+            self.assertIn('num_obra_social', serializer.errors)
 
     def test_endpoint_crear_ticket_falla_si_hay_inconsistencia_afiliado(self):
         """Verifica vía POST /app/tickets/ que se rechace el ticket con 400 Bad Request ante inconsistencia."""

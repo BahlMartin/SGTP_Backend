@@ -29,6 +29,13 @@ class PacienteSerializer(serializers.ModelSerializer):
         validar_texto(value, "El nombre de la obra social es obligatorio.")
         return value.strip()
 
+    def validate_num_obra_social(self, value: str) -> str:
+        from app.services.patient_service import PatientService
+        normalizado = PatientService.normalizar_num_afiliado(value)
+        if not normalizado:
+            raise serializers.ValidationError("El número de afiliado es obligatorio.")
+        return normalizado
+
     def validate_nombre(self, value: str) -> str:
         validar_solo_letras_min2(value)
         return value.strip()
@@ -52,8 +59,18 @@ class PacienteSerializer(serializers.ModelSerializer):
             if num_obra_social is None:
                 num_obra_social = self.instance.num_obra_social
 
+        from app.services.patient_service import PatientService
+        if 'num_obra_social' in attrs or not self.partial:
+            normalizado = PatientService.normalizar_num_afiliado(num_obra_social)
+            if not normalizado:
+                raise serializers.ValidationError({
+                    'num_obra_social': "El número de afiliado es obligatorio."
+                })
+            if 'num_obra_social' in attrs:
+                attrs['num_obra_social'] = normalizado
+            num_obra_social = normalizado
+
         if dni is not None:
-            from app.services.patient_service import PatientService
             PatientService.validar_consistencia_afiliado_y_dni(
                 dni=dni,
                 num_obra_social=num_obra_social,

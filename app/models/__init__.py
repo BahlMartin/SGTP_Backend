@@ -30,6 +30,7 @@ from app.models.box import (
 from app.models.ticket import (
     Ticket,
     TicketEstudios,
+    NotificacionAdmision,
     EstadoTicket,
     ClasificacionTriage,
 )
@@ -42,6 +43,7 @@ from app.models.audit import (
 )
 from app.models.reception import (
     TurnoRecepcion,
+    ReservaNumeroManual,
     EstadoTurnoRecepcion,
     CategoriaTurnoRecepcion,
 )
@@ -72,6 +74,8 @@ __all__ = [
     'Paciente',
     'Box',
     'Ticket',
+    'TicketEstudios',
+    'NotificacionAdmision',
     'AsignacionesBox',
     'EstadoBox',
     'EstadoTicket',
@@ -83,6 +87,7 @@ __all__ = [
     'ResultadoAuditoria',
     'AccionAuditoria',
     'TurnoRecepcion',
+    'ReservaNumeroManual',
     'EstadoTurnoRecepcion',
     'CategoriaTurnoRecepcion',
 ]
