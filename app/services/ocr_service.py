@@ -11,6 +11,7 @@ import io
 import json
 import math
 import re
+import time
 import unicodedata
 import logging
 from typing import List, Dict, Any, BinaryIO, Set, Tuple, Optional
@@ -376,7 +377,77 @@ class OCRIntegrationService:
     5. Sugerencias de estudios frecuentes complementarios.
     """
 
-    DEFAULT_GEMINI_VISION_MODEL = 'gemini-3.6-flash'
+    DEFAULT_GEMINI_VISION_MODEL = 'gemini-3.8-flash'
+    DEFAULT_GEMINI_VISION_FALLBACK_MODELS = ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash')
+    DEFAULT_GEMINI_VISION_MODEL_CHAIN = ','.join(DEFAULT_GEMINI_VISION_FALLBACK_MODELS)
+
+    GEMINI_CONTEXTUAL_SYSTEM_INSTRUCTION = (
+        "Eres un bioquímico clínico experto en interpretar órdenes médicas manuscritas en cursiva en Argentina.\n"
+        "Reglas estrictas para mapear estudios a la base de datos:\n"
+        "1. La lista de estudios del catálogo activo provista por el usuario contiene TODOS los nombres válidos de la base de datos. "
+        "Es la ÚNICA fuente permitida para completar 'estudios_catalogo'.\n"
+        "2. Cuando en la receta aparezca una abreviatura, sigla, sinónimo médico, nombre abreviado o una denominación distinta a la de la base de datos "
+        "(por ejemplo: 'Glucemia' -> estudio equivalente de Glucosa en suero/plasma, 'HMG' -> Hemograma Completo, 'Proteinuria' con nota 'orina 24hs' -> estudio equivalente en orina de 24hs), "
+        "debes traducirlo y devolver el nombre EXACTO (carácter por carácter) del estudio clínicamente equivalente dentro del catálogo provisto.\n"
+        "3. Usa siempre el diagnóstico presuntivo y las notas de muestra (suero, plasma, orina muestra aislada, orina 24hs, etc.) para elegir la variante exacta del catálogo.\n"
+        "4. Si un renglón solicita varios estudios o un perfil/batería, incluye todos los nombres exactos del catálogo que correspondan.\n"
+        "5. Nunca inventes, resumas ni alteres nombres del catálogo. Si un texto manuscrito no tiene equivalente clínico en el catálogo provisto, devuelve 'estudios_catalogo': [] conservando 'texto_manuscrito'."
+    )
+
+    GEMINI_CONTEXTUAL_RESPONSE_SCHEMA = {
+        'type': 'OBJECT',
+        'properties': {
+            'diagnostico_detectado': {'type': 'STRING'},
+            'notas_muestra': {'type': 'STRING'},
+            'estudios': {
+                'type': 'ARRAY',
+                'items': {
+                    'type': 'OBJECT',
+                    'properties': {
+                        'indice_renglon': {'type': 'INTEGER', 'nullable': True},
+                        'texto_manuscrito': {'type': 'STRING'},
+                        'estudios_catalogo': {
+                            'type': 'ARRAY',
+                            'items': {'type': 'STRING'},
+                        },
+                    },
+                    'required': ['indice_renglon', 'texto_manuscrito', 'estudios_catalogo'],
+                },
+            },
+        },
+        'required': ['diagnostico_detectado', 'notas_muestra', 'estudios'],
+    }
+
+    GEMINI_CROP_SYSTEM_INSTRUCTION = (
+        "Eres un asistente bioquímico clínico experto en leer órdenes médicas manuscritas en cursiva en Argentina.\n"
+        "Reglas estrictas:\n"
+        "1. La lista de estudios del catálogo activo provista por el usuario es la ÚNICA fuente permitida para 'estudios_catalogo'.\n"
+        "2. Si en el recorte figura una abreviatura, sigla o sinónimo con distinto nombre al guardado en la base de datos, "
+        "devuelve el nombre EXACTO (carácter por carácter) del estudio clínicamente equivalente dentro del catálogo provisto.\n"
+        "3. Nunca inventes ni modifiques nombres fuera del catálogo; si no hay equivalente claro, devuelve 'estudios_catalogo': []."
+    )
+
+    GEMINI_CROP_RESPONSE_SCHEMA = {
+        'type': 'OBJECT',
+        'properties': {
+            'resultados': {
+                'type': 'ARRAY',
+                'items': {
+                    'type': 'OBJECT',
+                    'properties': {
+                        'indice': {'type': 'INTEGER'},
+                        'texto': {'type': 'STRING'},
+                        'estudios_catalogo': {
+                            'type': 'ARRAY',
+                            'items': {'type': 'STRING'},
+                        },
+                    },
+                    'required': ['indice', 'texto', 'estudios_catalogo'],
+                },
+            },
+        },
+        'required': ['resultados'],
+    }
 
     @classmethod
     def calcular_similitud_estudio(
@@ -2357,94 +2428,163 @@ class OCRIntegrationService:
         return limpio
 
     @classmethod
-    def _resolver_modelo_gemini(cls) -> str:
-        """Retorna el único modelo Gemini habilitado (gemini-3.6-flash por defecto, sin cascada)."""
-        model_setting = str(
-            getattr(settings, 'OCR_VISION_MODEL', cls.DEFAULT_GEMINI_VISION_MODEL)
-            or cls.DEFAULT_GEMINI_VISION_MODEL
-        ).strip()
-        modelos = [m.strip() for m in model_setting.split(',') if m.strip()]
-        return modelos[0] if modelos else cls.DEFAULT_GEMINI_VISION_MODEL
+    def _resolver_modelos_gemini(cls) -> List[str]:
+        """
+        Retorna la lista ordenada y deduplicada de modelos Gemini configurados en OCR_VISION_MODEL.
+        Si OCR_VISION_MODEL está vacío o no definido, retorna la cascada por defecto
+        (gemini-3.8-flash -> gemini-3.7-flash -> gemini-2.5-flash).
+        """
+        raw = getattr(settings, 'OCR_VISION_MODEL', None)
+        if isinstance(raw, str):
+            modelos_raw = [m.strip() for m in raw.split(',') if m.strip()]
+        elif isinstance(raw, (list, tuple)):
+            modelos_raw = [str(m).strip() for m in raw if str(m or '').strip()]
+        else:
+            modelos_raw = []
+
+        if not modelos_raw:
+            return list(cls.DEFAULT_GEMINI_VISION_FALLBACK_MODELS)
+
+        dedup: List[str] = []
+        seen: Set[str] = set()
+        for modelo in modelos_raw:
+            if modelo not in seen:
+                seen.add(modelo)
+                dedup.append(modelo)
+        return dedup
 
     @classmethod
-    def _llamar_gemini_vision(cls, parts: List[Dict[str, Any]]) -> Tuple[str, str, str]:
+    def _resolver_modelo_gemini(cls) -> str:
+        """Retorna el modelo Gemini primario configurado (gemini-3.8-flash por defecto)."""
+        return cls._resolver_modelos_gemini()[0]
+
+    @staticmethod
+    def _formatear_catalogo_para_ia(catalogo_nombres: List[str]) -> str:
+        """Formatea los nombres activos de estudios de BD uno por línea sin duplicados."""
+        vistos: Set[str] = set()
+        lineas: List[str] = []
+        for raw in catalogo_nombres or []:
+            nombre = str(raw or '').strip()
+            if not nombre or nombre in vistos:
+                continue
+            vistos.add(nombre)
+            lineas.append(f"- {nombre}")
+        return '\n'.join(lineas)
+
+    @classmethod
+    def _llamar_gemini_vision(
+        cls,
+        parts: List[Dict[str, Any]],
+        system_instruction: Optional[str] = None,
+        response_schema: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, str, str]:
         """
-        Realiza una única consulta a la API de Gemini usando exclusivamente el modelo configurado
-        (gemini-3.6-flash por defecto), sin fallback a otros modelos.
+        Consulta la API de Gemini usando el modelo primario (gemini-3.8-flash por defecto),
+        con reintento ante HTTP 503 y cascada configurable de modelos ante fallos recuperables.
         Retorna (raw_content, error_ia, modelo_usado).
         """
-        modelo_unico = cls._resolver_modelo_gemini()
+        modelos = cls._resolver_modelos_gemini()
         api_key = str(getattr(settings, 'OCR_VISION_API_KEY', '') or '').strip()
         timeout = float(getattr(settings, 'OCR_VISION_TIMEOUT_SECONDS', 20.0) or 20.0)
+        raw_retry_delay = getattr(settings, 'OCR_VISION_RETRY_DELAY_SECONDS', 0.8)
+        retry_delay = 0.8 if raw_retry_delay is None else max(0.0, float(raw_retry_delay))
 
         if not api_key:
             msg = 'No hay clave API configurada para consultar Gemini (OCR_VISION_API_KEY).'
             logger.warning(msg)
-            return '', msg, modelo_unico
+            return '', msg, modelos[0]
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo_unico}:generateContent?key={api_key}"
-        payload_gemini = {
-            'contents': [{'parts': parts}],
-            'generationConfig': {
-                'temperature': 0.1,
-                'responseMimeType': 'application/json'
-            }
+        generation_config: Dict[str, Any] = {
+            'temperature': 0.1,
+            'responseMimeType': 'application/json',
         }
+        if response_schema:
+            generation_config['responseSchema'] = response_schema
 
-        try:
-            resp = requests.post(url, json=payload_gemini, timeout=timeout)
-            if resp.status_code in (401, 403):
-                msg = (
-                    f"Gemini ({modelo_unico}) rechazó las credenciales API "
-                    f"(HTTP {resp.status_code}). Verificá OCR_VISION_API_KEY."
-                )
-                logger.warning(msg)
-                return '', msg, modelo_unico
-            if resp.status_code == 429:
-                msg = (
-                    f"Gemini ({modelo_unico}) alcanzó el límite de cuota o solicitudes "
-                    "(HTTP 429). Reintentá en unos instantes o asigná los estudios manualmente."
-                )
-                logger.warning(msg)
-                return '', msg, modelo_unico
-            if resp.status_code == 503:
-                msg = (
-                    f"Gemini ({modelo_unico}) se encuentra temporalmente sobrecargado "
-                    "(HTTP 503). Reintentá en unos segundos."
-                )
-                logger.warning(msg)
-                return '', msg, modelo_unico
-            if resp.status_code == 404:
-                msg = f"El modelo configurado '{modelo_unico}' no está disponible en Gemini (HTTP 404)."
-                logger.warning(msg)
-                return '', msg, modelo_unico
+        payload_gemini: Dict[str, Any] = {
+            'contents': [{'parts': parts}],
+            'generationConfig': generation_config,
+        }
+        if system_instruction and str(system_instruction).strip():
+            payload_gemini['systemInstruction'] = {
+                'parts': [{'text': str(system_instruction).strip()}]
+            }
 
-            resp.raise_for_status()
-            body = resp.json()
-            candidates = body.get('candidates') or []
-            raw_content = ''
-            if candidates:
-                c_parts = (candidates[0].get('content') or {}).get('parts') or []
-                if c_parts:
-                    raw_content = str(c_parts[0].get('text') or '')
-            if not raw_content.strip():
-                msg = f"Gemini ({modelo_unico}) devolvió una respuesta vacía."
-                logger.warning(msg)
-                return '', msg, modelo_unico
-            return raw_content, '', modelo_unico
-        except requests.exceptions.Timeout as exc:
-            msg = f"Tiempo de espera agotado al consultar Gemini ({modelo_unico}). Reintentá nuevamente."
-            logger.warning("%s Detalle: %s", msg, exc)
-            return '', msg, modelo_unico
-        except requests.exceptions.RequestException as exc:
-            status_code = getattr(getattr(exc, 'response', None), 'status_code', None)
-            msg = f"No se pudo conectar con Gemini ({modelo_unico}) (HTTP {status_code or 'error de red'})."
-            logger.warning("%s Detalle: %s", msg, exc)
-            return '', msg, modelo_unico
-        except (ValueError, KeyError, TypeError) as exc:
-            msg = f"Gemini ({modelo_unico}) devolvió una respuesta con formato inválido."
-            logger.warning("%s Detalle: %s", msg, exc)
-            return '', msg, modelo_unico
+        ultimo_error = ''
+        ultimo_modelo = modelos[0]
+
+        for modelo in modelos:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+            for attempt in range(2):
+                try:
+                    resp = requests.post(url, json=payload_gemini, timeout=timeout)
+                    if resp.status_code in (401, 403):
+                        msg = (
+                            f"Gemini ({modelo}) rechazó las credenciales API "
+                            f"(HTTP {resp.status_code}). Verificá OCR_VISION_API_KEY."
+                        )
+                        logger.warning(msg)
+                        return '', msg, modelo
+                    if resp.status_code == 503:
+                        msg = (
+                            f"Gemini ({modelo}) se encuentra temporalmente sobrecargado "
+                            "(HTTP 503). Reintentá en unos segundos."
+                        )
+                        logger.warning(msg)
+                        ultimo_error, ultimo_modelo = msg, modelo
+                        if attempt == 0:
+                            if retry_delay > 0:
+                                time.sleep(retry_delay)
+                            continue
+                        break
+                    if resp.status_code == 429:
+                        msg = (
+                            f"Gemini ({modelo}) alcanzó el límite de cuota o solicitudes "
+                            "(HTTP 429). Reintentá en unos instantes o asigná los estudios manualmente."
+                        )
+                        logger.warning(msg)
+                        ultimo_error, ultimo_modelo = msg, modelo
+                        break
+                    if resp.status_code == 404:
+                        msg = f"El modelo configurado '{modelo}' no está disponible en Gemini (HTTP 404)."
+                        logger.warning(msg)
+                        ultimo_error, ultimo_modelo = msg, modelo
+                        break
+
+                    resp.raise_for_status()
+                    body = resp.json()
+                    candidates = body.get('candidates') or []
+                    raw_content = ''
+                    if candidates:
+                        c_parts = (candidates[0].get('content') or {}).get('parts') or []
+                        if c_parts:
+                            raw_content = str(c_parts[0].get('text') or '')
+                    if not raw_content.strip():
+                        msg = f"Gemini ({modelo}) devolvió una respuesta vacía."
+                        logger.warning(msg)
+                        ultimo_error, ultimo_modelo = msg, modelo
+                        break
+                    return raw_content, '', modelo
+                except requests.exceptions.Timeout as exc:
+                    msg = f"Tiempo de espera agotado al consultar Gemini ({modelo}). Reintentá nuevamente."
+                    logger.warning("%s Detalle: %s", msg, exc)
+                    ultimo_error, ultimo_modelo = msg, modelo
+                    break
+                except requests.exceptions.RequestException as exc:
+                    status_code = getattr(getattr(exc, 'response', None), 'status_code', None)
+                    msg = f"No se pudo conectar con Gemini ({modelo}) (HTTP {status_code or 'error de red'})."
+                    logger.warning("%s Detalle: %s", msg, exc)
+                    ultimo_error, ultimo_modelo = msg, modelo
+                    break
+                except (ValueError, KeyError, TypeError) as exc:
+                    msg = f"Gemini ({modelo}) devolvió una respuesta con formato inválido."
+                    logger.warning("%s Detalle: %s", msg, exc)
+                    ultimo_error, ultimo_modelo = msg, modelo
+                    break
+
+        if len(modelos) > 1 and ultimo_error and 'Modelos intentados:' not in ultimo_error:
+            ultimo_error = f"{ultimo_error} (Modelos intentados: {', '.join(modelos)})"
+        return '', ultimo_error, ultimo_modelo
 
     @classmethod
     def _parsear_respuesta_vision_ia(
@@ -2493,9 +2633,9 @@ class OCRIntegrationService:
         estudios_activos: List[Estudios]
     ) -> Dict[int, str]:
         """
-        Asistente híbrido opcional (Gemini 3.6 Flash / Groq / Ollama) que interpreta recortes
+        Asistente híbrido opcional (Gemini IA / Groq / Ollama) que interpreta recortes
         manuscritos cursivos cuando la memoria local y PaddleOCR no alcanzan certeza suficiente.
-        Para Gemini consulta únicamente el modelo configurado (gemini-3.6-flash) sin fallbacks.
+        Para Gemini usa gemini-3.8-flash por defecto con reintento ante 503 y cascada configurable.
         """
         if not recortes_dudosos:
             return {}
@@ -2519,11 +2659,11 @@ class OCRIntegrationService:
             return {}
 
         catalogo_nombres = [est.nombre for est in estudios_activos if est and est.nombre]
+        catalogo_bloque = cls._formatear_catalogo_para_ia(catalogo_nombres)
         prompt = (
-            "Eres un asistente bioquímico experto en leer órdenes médicas manuscritas en cursiva en español. "
             "Para cada imagen de recorte numerada por 'indice', transcribe literalmente qué dice el papel ('texto') "
-            "y además selecciona los nombres exactos de los estudios del catálogo activo que corresponden ('estudios_catalogo'). "
-            f"Catálogo activo: {', '.join(catalogo_nombres)}. "
+            "y selecciona los nombres EXACTOS de los estudios de la base de datos que corresponden ('estudios_catalogo').\n"
+            f"Catálogo activo de la base de datos (un estudio por línea):\n{catalogo_bloque}\n"
             "Responde ÚNICAMENTE JSON válido con este formato exacto: "
             '{"resultados": [{"indice": <int>, "texto": "<texto transcrito o vacio>", "estudios_catalogo": ["<nombre exacto del catalogo>"]}]}'
         )
@@ -2534,7 +2674,11 @@ class OCRIntegrationService:
                 parts.append({'text': f"Bloque indice {idx} (OCR previo: '{raw_t}'):"})
                 parts.append({'inline_data': {'mime_type': mime_t, 'data': b64}})
 
-            raw_content, error_ia, _ = cls._llamar_gemini_vision(parts)
+            raw_content, error_ia, _ = cls._llamar_gemini_vision(
+                parts,
+                system_instruction=cls.GEMINI_CROP_SYSTEM_INSTRUCTION,
+                response_schema=cls.GEMINI_CROP_RESPONSE_SCHEMA,
+            )
             if error_ia or not raw_content:
                 return {}
             try:
@@ -2937,7 +3081,7 @@ class OCRIntegrationService:
         """
         Interpreta en contexto completo la imagen única saneada de la receta (diagnóstico presuntivo +
         lista manuscrita + indicaciones de muestra, con datos filiatorios y firma tapados/recortados)
-        usando exclusivamente gemini-3.6-flash sin fallbacks.
+        usando gemini-3.8-flash como modelo primario con reintento ante HTTP 503 y cascada configurable.
         """
         modelo_unico = cls._resolver_modelo_gemini()
         mime_type, b64_data = cls._extraer_mime_y_base64(imagen_contextual)
@@ -3007,17 +3151,17 @@ class OCRIntegrationService:
             else "No hubo renglones previos del OCR local; devuelve todos los estudios con 'indice_renglon': null."
         )
 
+        catalogo_bloque = cls._formatear_catalogo_para_ia(catalogo_nombres)
         prompt = (
-            "Eres un bioquímico experto en interpretar órdenes médicas manuscritas en cursiva en español en Argentina. "
             "Observas la zona clínica saneada de una receta médica (sin datos personales ni firma). "
-            "Lee todo en contexto de arriba hacia abajo antes de responder: "
-            "1) 'diagnostico_detectado': diagnóstico presuntivo o motivo clínico si figura (ej. 'baja masa nefronal'). "
-            "2) 'notas_muestra': indicaciones de muestra que aplican a los estudios (ej. 'orina muestra aislada', 'orina 24hs', 'en suero'). "
-            "3) 'estudios': lista exhaustiva de TODOS los estudios solicitados de arriba hacia abajo sin omitir el primero ni trazos bajo sombra. "
+            "Lee todo en contexto de arriba hacia abajo antes de responder:\n"
+            "1) 'diagnostico_detectado': diagnóstico presuntivo o motivo clínico si figura (ej. 'baja masa nefronal').\n"
+            "2) 'notas_muestra': indicaciones de muestra que aplican a los estudios (ej. 'orina muestra aislada', 'orina 24hs', 'en suero').\n"
+            "3) 'estudios': lista exhaustiva de TODOS los estudios solicitados de arriba hacia abajo sin omitir el primero ni trazos bajo sombra.\n"
             "Para cada estudio indica 'indice_renglon' (el entero correspondiente de la guía si coincide con un renglón previo, o null si fue omitido), "
-            "'texto_manuscrito' (transcripción literal de la orden, ej. 'proteinuria') y 'estudios_catalogo' (lista de nombres EXACTOS del catálogo activo que corresponden al pedido según el contexto completo). "
+            "'texto_manuscrito' (transcripción literal de la orden, ej. 'proteinuria') y 'estudios_catalogo' (lista de nombres EXACTOS del catálogo de la base de datos que corresponden al pedido según su equivalencia clínica y contexto completo).\n"
             f"{contexto_bloque}\n"
-            f"Catálogo activo completo: {', '.join(catalogo_nombres)}.\n"
+            f"Catálogo activo de la base de datos (un estudio por línea; devolvé SOLO nombres EXACTOS de esta lista en 'estudios_catalogo'):\n{catalogo_bloque}\n"
             "Responde ÚNICAMENTE JSON válido con este formato exacto: "
             '{"diagnostico_detectado": "<texto o vacio>", "notas_muestra": "<texto o vacio>", '
             '"estudios": [{"indice_renglon": <int o null>, "texto_manuscrito": "<texto>", "estudios_catalogo": ["<nombre exacto del catalogo>"]}]}'
@@ -3028,7 +3172,11 @@ class OCRIntegrationService:
             {'inline_data': {'mime_type': mime_type, 'data': b64_data}},
         ]
 
-        raw_content, error_ia, modelo_usado = cls._llamar_gemini_vision(parts)
+        raw_content, error_ia, modelo_usado = cls._llamar_gemini_vision(
+            parts,
+            system_instruction=cls.GEMINI_CONTEXTUAL_SYSTEM_INSTRUCTION,
+            response_schema=cls.GEMINI_CONTEXTUAL_RESPONSE_SCHEMA,
+        )
         if error_ia:
             return {
                 'resultados': [],

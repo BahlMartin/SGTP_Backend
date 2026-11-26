@@ -189,7 +189,7 @@ class RetroalimentarOCRView(APIView):
 class InterpretarRecortesIAView(APIView):
     """
     Endpoint bajo demanda de Admisión para interpretar la imagen contextual saneada
-    de la receta (sin PHI ni firma médica) o recortes aislados heredados con Gemini 3.6 Flash.
+    de la receta (sin PHI ni firma médica) o recortes aislados heredados con Gemini IA.
     """
     parser_classes = [JSONParser]
     permission_classes = [IsAuthenticated, IsAdmisionOrJefa]

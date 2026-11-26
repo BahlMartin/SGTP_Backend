@@ -1846,45 +1846,150 @@ class OCRIntegrationTestCase(TestCase):
             self.assertNotIn(dist.id, ids_sug)
 
     @override_settings(
-        OCR_VISION_API_KEY='test-gemini-36-key',
+        OCR_VISION_API_KEY='test-gemini-38-key',
         OCR_VISION_PROVIDER='gemini',
-        OCR_VISION_MODEL='gemini-3.6-flash',
+        OCR_VISION_MODEL='gemini-3.8-flash,gemini-3.7-flash,gemini-2.5-flash',
+        OCR_VISION_RETRY_DELAY_SECONDS=0,
     )
     @patch('app.services.ocr_service.requests.post')
-    def test_gemini_solo_llama_gemini_3_6_flash_sin_fallback(self, mock_post):
-        """Valida que Gemini llame exclusivamente a gemini-3.6-flash una sola vez y devuelva aviso claro sin fallback."""
-        self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.6-flash')
-        crop_ctx = self._build_handwritten_webp('proteinuria', thickness=2, scale=1.0)
+    def test_gemini_modelo_3_8_flash_reintento_503_y_cascada_fallback(self, mock_post):
+        """Valida resolución por defecto gemini-3.8-flash, reintento ante 503, cascada de fallback, aborto en 401/403 y agotamiento."""
+        # 1. Resolución de modelos por defecto, vacío/None y modelo único explícito
+        self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.8-flash')
+        self.assertEqual(
+            OCRIntegrationService._resolver_modelos_gemini(),
+            ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'],
+        )
+        for empty_val in ('', None):
+            with override_settings(OCR_VISION_MODEL=empty_val):
+                self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.8-flash')
+                self.assertEqual(
+                    OCRIntegrationService._resolver_modelos_gemini(),
+                    ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'],
+                )
+        with override_settings(OCR_VISION_MODEL='gemini-2.5-flash'):
+            self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-2.5-flash')
+            self.assertEqual(OCRIntegrationService._resolver_modelos_gemini(), ['gemini-2.5-flash'])
 
-        for status_code, texto_esperado in ((429, '429'), (503, '503'), (404, '404')):
+        def _mock_status(code):
+            resp = MagicMock()
+            resp.status_code = code
+            return resp
+
+        def _mock_ok():
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                'candidates': [{
+                    'content': {
+                        'parts': [{
+                            'text': json.dumps({
+                                'diagnostico_detectado': '',
+                                'notas_muestra': '',
+                                'estudios': [{
+                                    'indice_renglon': 0,
+                                    'texto_manuscrito': 'hemograma',
+                                    'estudios_catalogo': ['Hemograma Completo Automatizado'],
+                                }],
+                            })
+                        }]
+                    }
+                }]
+            }
+            return resp
+
+        crop_ctx = self._build_handwritten_webp('hemograma', thickness=2, scale=1.0)
+        contexto = [{'indice': 0, 'texto_ocr': 'hmg'}]
+
+        # 2. Reintento en mismo modelo ante HTTP 503 (1er 503 -> 2do 200 en gemini-3.8-flash)
+        mock_post.reset_mock()
+        mock_post.side_effect = [_mock_status(503), _mock_ok()]
+        res_retry = OCRIntegrationService.interpretar_receta_contextual(
+            imagen_contextual=crop_ctx,
+            contexto_renglones=contexto,
+        )
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertTrue(all(
+            'models/gemini-3.8-flash:generateContent' in call[0][0]
+            for call in mock_post.call_args_list
+        ))
+        self.assertEqual(res_retry['modelo_usado'], 'gemini-3.8-flash')
+        self.assertEqual(res_retry['error_ia'], '')
+        self.assertEqual(len(res_retry['resultados']), 1)
+
+        # 3. Cascada de fallback entre modelos: 3.8 (503 x2) -> 3.7 (429) -> 2.5 (200)
+        mock_post.reset_mock()
+        mock_post.side_effect = [
+            _mock_status(503),
+            _mock_status(503),
+            _mock_status(429),
+            _mock_ok(),
+        ]
+        res_cascade = OCRIntegrationService.interpretar_receta_contextual(
+            imagen_contextual=crop_ctx,
+            contexto_renglones=contexto,
+        )
+        self.assertEqual(mock_post.call_count, 4)
+        urls_cascade = [call[0][0] for call in mock_post.call_args_list]
+        for url, expected_model in zip(
+            urls_cascade,
+            ('gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'),
+        ):
+            self.assertIn(f'models/{expected_model}:generateContent', url)
+        self.assertEqual(res_cascade['modelo_usado'], 'gemini-2.5-flash')
+        self.assertEqual(res_cascade['error_ia'], '')
+        self.assertEqual(len(res_cascade['resultados']), 1)
+
+        # 4. Aborto inmediato en 401 y 403 (sin reintento ni fallback)
+        for status_code in (401, 403):
             mock_post.reset_mock()
-            resp_err = MagicMock()
-            resp_err.status_code = status_code
-            mock_post.return_value = resp_err
-
-            res = OCRIntegrationService.interpretar_receta_contextual(
+            mock_post.side_effect = None
+            mock_post.return_value = _mock_status(status_code)
+            res_auth = OCRIntegrationService.interpretar_receta_contextual(
                 imagen_contextual=crop_ctx,
-                contexto_renglones=[{'indice': 0, 'texto_ocr': 'ptenunia'}],
+                contexto_renglones=contexto,
             )
             self.assertEqual(mock_post.call_count, 1)
-            called_url = mock_post.call_args[0][0]
-            self.assertIn('models/gemini-3.6-flash:generateContent', called_url)
-            self.assertEqual(res['modelo_usado'], 'gemini-3.6-flash')
-            self.assertIn(texto_esperado, res['error_ia'])
-            self.assertEqual(res['resultados'], [])
-            self.assertEqual(res['renglones_nuevos'], [])
+            self.assertIn('models/gemini-3.8-flash:generateContent', mock_post.call_args[0][0])
+            self.assertEqual(res_auth['modelo_usado'], 'gemini-3.8-flash')
+            self.assertIn(str(status_code), res_auth['error_ia'])
+            self.assertEqual(res_auth['resultados'], [])
+            self.assertEqual(res_auth['renglones_nuevos'], [])
 
+        # 5a. Todos los modelos agotados con HTTP 503 (2 intentos c/u = 6 llamadas)
+        mock_post.reset_mock()
+        mock_post.side_effect = None
+        mock_post.return_value = _mock_status(503)
+        res_503_all = OCRIntegrationService.interpretar_receta_contextual(
+            imagen_contextual=crop_ctx,
+            contexto_renglones=contexto,
+        )
+        self.assertEqual(mock_post.call_count, 6)
+        self.assertEqual(res_503_all['resultados'], [])
+        self.assertEqual(res_503_all['renglones_nuevos'], [])
+        self.assertIn('503', res_503_all['error_ia'])
+        for expected_model in ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'):
+            self.assertIn(expected_model, res_503_all['error_ia'])
+
+        # 5b. Todos los modelos agotados con Timeout (1 intento c/u = 3 llamadas)
         mock_post.reset_mock()
         mock_post.side_effect = requests.exceptions.Timeout('read timeout')
-        res_timeout = OCRIntegrationService.interpretar_receta_contextual(imagen_contextual=crop_ctx)
-        self.assertEqual(mock_post.call_count, 1)
-        self.assertEqual(res_timeout['modelo_usado'], 'gemini-3.6-flash')
-        self.assertIn('Tiempo de espera', res_timeout['error_ia'])
+        res_timeout_all = OCRIntegrationService.interpretar_receta_contextual(
+            imagen_contextual=crop_ctx,
+            contexto_renglones=contexto,
+        )
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertEqual(res_timeout_all['resultados'], [])
+        self.assertEqual(res_timeout_all['renglones_nuevos'], [])
+        self.assertIn('Tiempo de espera', res_timeout_all['error_ia'])
+        for expected_model in ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'):
+            self.assertIn(expected_model, res_timeout_all['error_ia'])
 
     @override_settings(
-        OCR_VISION_API_KEY='test-gemini-36-key',
+        OCR_VISION_API_KEY='test-gemini-38-key',
         OCR_VISION_PROVIDER='gemini',
-        OCR_VISION_MODEL='gemini-3.6-flash',
+        OCR_VISION_MODEL='gemini-3.8-flash,gemini-3.7-flash,gemini-2.5-flash',
+        OCR_VISION_RETRY_DELAY_SECONDS=0,
     )
     @patch('app.services.ocr_service.requests.post')
     def test_endpoint_interpretar_receta_contextual_catalogo_completo_y_renglones_nuevos(self, mock_post):
@@ -1915,6 +2020,13 @@ class OCRIntegrationTestCase(TestCase):
             nombre='Zzz Vitamina Especial Final',
             tipo_muestra=TipoMuestra.SANGRE,
             activo=True,
+        )
+        EstudioAliasAprendido.objects.create(
+            texto_patron='alias secreto local ocr',
+            estudio=est_prot_orina,
+            veces_confirmado=5,
+            confianza_score=100.0,
+            estado_revision='APROBADO_AUTOMATICO',
         )
 
         mock_resp = MagicMock()
@@ -1961,14 +2073,23 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         mock_post.assert_called_once()
         called_url = mock_post.call_args[0][0]
-        self.assertIn('models/gemini-3.6-flash:generateContent', called_url)
+        self.assertIn('models/gemini-3.8-flash:generateContent', called_url)
 
-        sent_prompt = mock_post.call_args[1]['json']['contents'][0]['parts'][0]['text']
-        self.assertIn('Zzz Vitamina Especial Final', sent_prompt)
+        payload_sent = mock_post.call_args[1]['json']
+        sent_prompt = payload_sent['contents'][0]['parts'][0]['text']
+        sent_sys_inst = payload_sent.get('systemInstruction', {}).get('parts', [{}])[0].get('text', '')
+        self.assertIn('ÚNICA fuente permitida', sent_sys_inst)
+        self.assertEqual(
+            payload_sent['generationConfig'].get('responseSchema'),
+            OCRIntegrationService.GEMINI_CONTEXTUAL_RESPONSE_SCHEMA,
+        )
+        self.assertIn('- Zzz Vitamina Especial Final', sent_prompt)
+        self.assertNotIn('alias secreto local ocr', sent_prompt)
+        self.assertNotIn('alias secreto local ocr', sent_sys_inst)
 
         payload = resp.json()
         self.assertEqual(payload['error_ia'], '')
-        self.assertEqual(payload['modelo_usado'], 'gemini-3.6-flash')
+        self.assertEqual(payload['modelo_usado'], 'gemini-3.8-flash')
         self.assertEqual(payload['diagnostico_detectado'], 'baja masa nefronal')
         self.assertEqual(payload['notas_muestra'], 'orina muestra aislada')
         self.assertEqual(len(payload['resultados']), 1)
@@ -1987,7 +2108,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertIsNotNone(audit)
         self.assertEqual(audit.resultado, ResultadoAuditoria.EXITO)
         self.assertEqual(audit.metadata.get('modo'), 'receta_contextual_ia')
-        self.assertEqual(audit.metadata.get('motor_ia'), 'gemini-3.6-flash')
+        self.assertEqual(audit.metadata.get('motor_ia'), 'gemini-3.8-flash')
 
     def test_trazos_sin_tope_seis_y_trae_estudios_de_trazos_coincidentes(self):
         """Valida que no exista tope fijo de 6 trazos por renglón y que sus estudios pasen a recomendados."""
