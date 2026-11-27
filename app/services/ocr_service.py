@@ -216,6 +216,34 @@ _MARCADORES_PERFIL_LIPIDICO = {
     'h d p', 'hx d p', 'covtemel', 'costemel', 'costerel',
 }
 
+# Filtros administrativos / sellos / diagnósticos / fechas (Exp A)
+_ADMIN_KEYWORDS = {
+    'especialidad', 'cirugia', 'apellido', 'ynombre', 'fiscalizacion',
+    'auxiliar', 'superior', 'matricula', 'afiliado', 'hospital', 'sanatorio',
+    'consultorio', 'direccion', 'domicilio', 'telefono', 'firma', 'sello',
+    'obra social', 'credencial', 'paciente', 'documento', 'dni', 'edad',
+    'fecha', 'recetario', 'prescripcion', 'indicaciones', 'clinica medica',
+    'medicina general', 'cirugia general', 'guardia', 'servicio de',
+    'dr', 'dra', 'medico', 'medica', 'mp', 'mn',
+}
+_ADMIN_PHRASES = (
+    'cirugia general',
+    'clinica medica',
+    'medicina general',
+    'obra social',
+    'auxiliar superior',
+    'apellido ynombre',
+    'apellido y nombre',
+    'servicio de',
+)
+_DX_KEYWORDS = {
+    'dx', 'dg', 'diag', 'diagnostico', 'presuntivo',
+    'dolor', 'abdomen', 'abd', 'fiebre', 'control',
+}
+_DATE_RE = re.compile(r'^\s*\d{1,2}\s*[/\-\.]\s*\d{1,2}\s*[/\-\.]\s*\d{2,4}\s*$')
+_PURE_NUM_RE = re.compile(r'^[\d\s/\-\.\:\(\)\°\º]+$')
+_MATRICULA_ABBR_RE = re.compile(r'(?:^|\s)m\.\s*[pn]\.?(?:\s|$|\d)', re.IGNORECASE)
+
 
 def _normalizar_plus_ocr(texto: str) -> str:
     """Convierte '+' pegado al inicio de un vocablo OCR ('+g' -> 'tg') preservando separadores 'A + B'."""
@@ -377,8 +405,8 @@ class OCRIntegrationService:
     5. Sugerencias de estudios frecuentes complementarios.
     """
 
-    DEFAULT_GEMINI_VISION_MODEL = 'gemini-3.8-flash'
-    DEFAULT_GEMINI_VISION_FALLBACK_MODELS = ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash')
+    DEFAULT_GEMINI_VISION_MODEL = 'gemini-3.1-flash-lite'
+    DEFAULT_GEMINI_VISION_FALLBACK_MODELS = ('gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash')
     DEFAULT_GEMINI_VISION_MODEL_CHAIN = ','.join(DEFAULT_GEMINI_VISION_FALLBACK_MODELS)
 
     GEMINI_CONTEXTUAL_SYSTEM_INSTRUCTION = (
@@ -523,12 +551,20 @@ class OCRIntegrationService:
         if es_match_microalb:
             max_score = max(max_score, 96.0)
 
-        if estudio_norm in ('lipidograma', 'perfil lipidico') and (
-            texto_norm in _MARCADORES_PERFIL_LIPIDICO
-            or any(p in _MARCADORES_PERFIL_LIPIDICO for p in palabras_texto)
-            or any(c in ('lipidograma', 'perfil lipidico', 'colesterol') for c in conceptos_busqueda)
-        ):
-            max_score = max(max_score, 96.0)
+        tiene_hdl_ldl = any(p in ('hdl', 'ldl') for p in palabras_texto)
+        tiene_col_tg = (
+            any(c in ('colesterol', 'trigliceridos') for c in (conceptos_busqueda | conceptos_ocr))
+            or any(p in ('colesterol', 'colest', 'trigliceridos', 'tg') for p in palabras_texto)
+        )
+        if estudio_norm in ('lipidograma', 'perfil lipidico'):
+            if tiene_hdl_ldl and tiene_col_tg:
+                max_score = 100.0
+            elif (
+                texto_norm in _MARCADORES_PERFIL_LIPIDICO
+                or any(p in _MARCADORES_PERFIL_LIPIDICO for p in palabras_texto)
+                or any(c in ('lipidograma', 'perfil lipidico', 'colesterol') for c in conceptos_busqueda)
+            ):
+                max_score = max(max_score, 96.0)
 
         palabras_estudio_utiles = [w for w in palabras_estudio if w not in STOPWORDS_MEDICAS]
         token_primario_estudio = palabras_estudio_utiles[0] if palabras_estudio_utiles else ''
@@ -584,10 +620,14 @@ class OCRIntegrationService:
                             return 100.0
                         max_score = max(max_score, 95.0)
                         continue
-                    ratio_palabra = fuzz.ratio(concepto, w_estudio)
-                    if es_token_secundario_sin_primario and ratio_palabra < 75.0:
+                    # Exp A: Prohibir fuzzy matching en siglas/tokens cortos (<= 4 caracteres)
+                    if min(len(concepto), len(w_estudio)) <= 4:
                         continue
-                    umbral_palabra = 80.0 if min(len(concepto), len(w_estudio)) < 4 else min_score
+                    ratio_palabra = fuzz.ratio(concepto, w_estudio)
+                    # Exp A: Endurecer umbral de token secundario sin token primario (>= 88.0)
+                    if es_token_secundario_sin_primario and ratio_palabra < 88.0:
+                        continue
+                    umbral_palabra = max(min_score, 88.0) if es_token_secundario_sin_primario else min_score
                     if ratio_palabra >= umbral_palabra:
                         val = min(94.0, ratio_palabra * 0.95) if es_ocr_var else ratio_palabra
                         if tiene_calificador_no_solicitado and len(palabras_estudio_utiles) >= 2:
@@ -611,14 +651,14 @@ class OCRIntegrationService:
 
             if len(concepto.split()) > 1:
                 score_set = fuzz.token_set_ratio(concepto, estudio_norm)
-                if score_set >= 80:
+                if score_set >= 85.0:
                     val = min(94.0, score_set * 0.95) if es_ocr_var else score_set
                     if tiene_calificador_no_solicitado and len(palabras_estudio_utiles) >= 2:
                         val = min(val, 70.0)
                     max_score = max(max_score, val)
                 elif min_score < 80.0:
                     score_sort = fuzz.token_sort_ratio(concepto, estudio_norm)
-                    if len(palabras_estudio_utiles) >= 2 and sim_token_primario < 55.0 and score_sort < 75.0:
+                    if len(palabras_estudio_utiles) >= 2 and sim_token_primario < 55.0 and score_sort < 85.0:
                         continue
                     if score_sort >= min_score:
                         val = min(94.0, score_sort * 0.95) if es_ocr_var else score_sort
@@ -690,6 +730,68 @@ class OCRIntegrationService:
             return True
 
         return False
+
+    @classmethod
+    def _es_linea_administrativa_o_no_estudio(cls, raw_texto: str) -> Tuple[bool, str]:
+        """
+        Detecta encabezados, membretes, sellos médicos, diagnósticos (Dx) y fechas completas
+        que no corresponden a estudios clínicos. Incluye bypass de seguridad si aparece
+        un alias o término clínico conocido >= 4 caracteres.
+        """
+        s = str(raw_texto or '').strip()
+        if not s or s.lower() == '[manuscrito a revisar]':
+            return False, ''
+        if _DATE_RE.match(s):
+            return True, 'fecha'
+        if _PURE_NUM_RE.match(s):
+            return True, 'numerico'
+
+        norm = normalizar_texto_clinico(s)
+        if not norm or len(norm) < 2:
+            return True, 'vacio'
+        tokens = [t for t in re.split(r'[\s/]+', norm) if t]
+
+        # Bypass de seguridad: si la línea menciona explícitamente un alias o término clínico >= 4 chars
+        # (ej. "Dx anemia - hemograma"), NO se descarta.
+        terminos_clinicos_fuertes = (
+            {k for k in ALIAS_CLINICOS_MAP.keys() if ' ' not in k and len(k) >= 4}
+            | {w for v in ALIAS_CLINICOS_MAP.values() for w in v.split() if len(w) >= 4}
+            | {a for a in cls._ACRONIMOS_CLINICOS_CLAROS if len(a) >= 4}
+        ) - _ADMIN_KEYWORDS - _DX_KEYWORDS - STOPWORDS_MEDICAS
+        if any(t in terminos_clinicos_fuertes for t in tokens):
+            return False, ''
+
+        if _MATRICULA_ABBR_RE.search(s):
+            return True, 'admin_matricula'
+
+        for phrase in _ADMIN_PHRASES:
+            if phrase in norm:
+                return True, f'admin_phrase:{phrase}'
+
+        admin_hits: List[str] = []
+        for t in tokens:
+            if t in _ADMIN_KEYWORDS:
+                admin_hits.append(t)
+            elif len(t) >= 7:
+                for ak in _ADMIN_KEYWORDS:
+                    if ' ' not in ak and len(ak) >= 7 and fuzz.ratio(t, ak) >= 85.0:
+                        admin_hits.append(f'{t}~{ak}')
+                        break
+        if admin_hits:
+            return True, f'admin_tokens:{",".join(admin_hits[:3])}'
+
+        if tokens and tokens[0] in ('dx', 'dg', 'diag', 'diagnostico'):
+            return True, f'dx_prefix:{tokens[0]}'
+        dx_hits = [t for t in tokens if t in _DX_KEYWORDS]
+        if len(dx_hits) >= 2:
+            return True, f'dx_tokens:{",".join(dx_hits)}'
+
+        # Fragmentos de sello médico (ej. "nia Gen' eneral")
+        for t in tokens:
+            if len(t) >= 5 and fuzz.ratio(t, 'general') >= 82.0:
+                return True, f'stamp_frag:{t}'
+
+        return False, ''
 
     @staticmethod
     def _dividir_subsegmentos(raw_texto: str) -> List[str]:
@@ -937,7 +1039,7 @@ class OCRIntegrationService:
             else None
         )
 
-        if not es_manuscrito_sin_texto and (not texto_norm or texto_norm in textos_descartados_globales):
+        if not es_manuscrito_sin_texto and texto_norm and texto_norm in textos_descartados_globales:
             return {
                 'indice': indice,
                 'texto_renglon': raw_texto,
@@ -950,14 +1052,47 @@ class OCRIntegrationService:
                 'recomendados': []
             }
 
+        # Exp A: Clasificador de línea (administrativa/sello/Dx/fecha vs basura OCR corta solo-visual)
+        skip_lexical = es_manuscrito_sin_texto
+        if not es_manuscrito_sin_texto:
+            es_admin_linea, motivo_admin = cls._es_linea_administrativa_o_no_estudio(raw_texto)
+            if es_admin_linea:
+                if (
+                    motivo_admin in ('vacio', 'numerico')
+                    and len(texto_norm) <= 3
+                    and (bool(texto_norm) or query_crop is not None or bool(firma_norm))
+                ):
+                    # Basura OCR corta sobre cursiva (ej. '7-', '-H'): saltea SOLO léxico, mantiene visual
+                    skip_lexical = True
+                else:
+                    return {
+                        'indice': indice,
+                        'texto_renglon': raw_texto,
+                        'texto_normalizado': texto_norm,
+                        'es_ruido_aprendido': True,
+                        'combo_detectado': None,
+                        'imagen_muestra_conocida': '',
+                        'imagenes_muestra_conocidas': [],
+                        'trazos_coincidentes': [],
+                        'recomendados': []
+                    }
+            if (
+                not skip_lexical
+                and texto_norm not in ALIAS_CLINICOS_MAP
+                and not any(len(tok) >= 2 for tok in texto_norm.split())
+                and not any(normalizar_texto_clinico(a.texto_patron) == texto_norm for a in alias_activos)
+            ):
+                # Tokens aislados de 1 letra (ej. 'C C', 'o d o'): saltea SOLO léxico, mantiene visual
+                skip_lexical = True
+
         estudios_por_id = {e.id: e for e in estudios_activos}
         candidatos_por_id: Dict[int, Dict[str, Any]] = {}
         mejor_por_segmento: Dict[str, Tuple[int, float]] = {}
         mejor_tie_por_segmento: Dict[str, Tuple[Any, ...]] = {}
         sub_segmentos: List[str] = (
-            cls._dividir_subsegmentos(raw_texto) if not es_manuscrito_sin_texto else []
+            cls._dividir_subsegmentos(raw_texto) if not skip_lexical else []
         )
-        es_renglon_multi_segmento = not es_manuscrito_sin_texto and len(sub_segmentos) > 1
+        es_renglon_multi_segmento = not skip_lexical and len(sub_segmentos) > 1
         combo_detectado = None
         imagen_muestra_conocida = ''
         imagenes_muestra_conocidas: List[str] = []
@@ -1228,8 +1363,8 @@ class OCRIntegrationService:
         mejor_score_trazo = 0.0
         top_score_estudio_paso0 = 0.0
         umbral_directo = 78.0 if usando_imagen_real else 92.0
-        umbral_sec_base_cv = 35.0
-        umbral_sec_final_cv = 35.0
+        umbral_sec_base_cv = 42.0
+        umbral_sec_final_cv = 42.0
         umbral_alias_sec_base_cv = 24.0
         umbral_alias_sec_final_cv = 22.0
         umbral_sec_base_vhash = 55.0
@@ -1239,10 +1374,11 @@ class OCRIntegrationService:
         candidatos_secundarios_paso0: List[
             Tuple[int, float, float, List[int], Dict[str, float]]
         ] = []
+        score_consenso_por_estudio: Dict[int, float] = {}
 
         if usando_imagen_real or firma_norm:
             umbral_descarte = 68.0 if usando_imagen_real else 88.0
-            umbral_coincidencia = 40.0 if usando_imagen_real else 82.0
+            umbral_coincidencia = 42.0 if usando_imagen_real else 82.0
             umbral_consenso = 76.0 if usando_imagen_real else 85.0
             umbral_ganador = 76.0 if usando_imagen_real else 84.0
             margen_descarte = 5.0 if usando_imagen_real else 0.0
@@ -1267,7 +1403,7 @@ class OCRIntegrationService:
             mejor_recorte_id = None
             coincidencias_por_estudio: Dict[int, int] = {}
             peso_acumulado_por_estudio: Dict[int, float] = {}
-            suma_score_ponderado: Dict[int, float] = {}
+            matches_por_estudio: Dict[int, List[Tuple[float, float]]] = {}
             mejor_score_por_estudio: Dict[int, float] = {}
             mejor_recorte_por_estudio: Dict[int, int] = {}
             recortes_coincidentes_detallados: List[
@@ -1343,7 +1479,7 @@ class OCRIntegrationService:
                     rec_ids_hidratar = [
                         rec_id
                         for rec_id, _, _, sv_base, _, _, _ in pares_evaluados
-                        if sv_base > umbral_sec_base_cv
+                        if sv_base >= umbral_sec_base_cv
                     ]
                     _precalcular_similitudes_negativas(rec_ids_hidratar)
 
@@ -1356,7 +1492,7 @@ class OCRIntegrationService:
                     sv = sv_base
                     if (
                         sv_base >= umbral_boost
-                        and not es_manuscrito_sin_texto
+                        and not skip_lexical
                         and texto_det_norm
                         and len(texto_norm) >= 2
                         and fuzz.ratio(texto_norm, texto_det_norm) >= 65
@@ -1375,6 +1511,11 @@ class OCRIntegrationService:
                         peso_voto_in=peso_voto,
                     )
 
+                    # Exp D: Penalización logarítmica suave (pen_soft) en recortes multi-estudio (n >= 2)
+                    n_ests = len(est_ids_validos)
+                    if usando_imagen_real and n_ests >= 2:
+                        sv = max(0.0, sv - 3.0 * math.log2(n_ests))
+
                     sv = round(max(0.0, min(100.0, sv)), 2)
 
                     if sv >= umbral_coincidencia:
@@ -1385,7 +1526,6 @@ class OCRIntegrationService:
                             est_ids_validos,
                             dict(metricas_cv) if metricas_cv else {},
                         ))
-                        n_ests = len(est_ids_validos)
                         factor_especif = (
                             1.0
                             if n_ests == 1
@@ -1395,14 +1535,14 @@ class OCRIntegrationService:
                         for eid in est_ids_validos:
                             coincidencias_por_estudio[eid] = coincidencias_por_estudio.get(eid, 0) + 1
                             peso_acumulado_por_estudio[eid] = peso_acumulado_por_estudio.get(eid, 0.0) + peso_efectivo
-                            suma_score_ponderado[eid] = suma_score_ponderado.get(eid, 0.0) + (sv * peso_efectivo)
+                            matches_por_estudio.setdefault(eid, []).append((sv, peso_efectivo))
                             if sv > mejor_score_por_estudio.get(eid, 0.0):
                                 mejor_score_por_estudio[eid] = sv
                                 mejor_recorte_por_estudio[eid] = rec_id
                     elif (
-                        (sv_base > umbral_sec_base and sv > umbral_sec_final)
-                        if usando_imagen_real
-                        else (sv_base >= umbral_sec_base and sv >= umbral_sec_final)
+                        not usando_imagen_real
+                        and sv_base >= umbral_sec_base
+                        and sv >= umbral_sec_final
                     ):
                         candidatos_secundarios_paso0.append((
                             rec_id,
@@ -1452,31 +1592,44 @@ class OCRIntegrationService:
                         'metricas': dict(metricas_item) if metricas_item else {},
                     })
 
+                # Exp D: Consenso Top-4 k-NN por estudio (evita diluir con recortes débiles)
                 estudios_elegibles: List[Tuple[int, float, float, int]] = []
                 for eid, cnt in coincidencias_por_estudio.items():
-                    peso_acc = peso_acumulado_por_estudio.get(eid, float(cnt))
-                    avg_pond = (
-                        suma_score_ponderado.get(eid, 0.0) / peso_acc
-                        if peso_acc > 0.0
-                        else mejor_score_por_estudio.get(eid, 0.0)
+                    items_est = sorted(matches_por_estudio.get(eid, []), key=lambda x: x[0], reverse=True)
+                    top_items = items_est[:4]
+                    best_sv = top_items[0][0] if top_items else mejor_score_por_estudio.get(eid, 0.0)
+                    peso_top4 = sum(w for _, w in top_items)
+                    avg_top4 = (
+                        sum(s * w for s, w in top_items) / peso_top4
+                        if peso_top4 > 0.0
+                        else best_sv
                     )
-                    consenso_bonus = min(12.0, max(0.0, (peso_acc - 1.0) * 3.0))
+                    peso_acc = peso_acumulado_por_estudio.get(eid, float(cnt))
+                    if usando_imagen_real:
+                        soporte_extra = sum(
+                            w for s, w in top_items[1:]
+                            if s >= max(umbral_coincidencia, best_sv - 7.0)
+                        )
+                        consenso_bonus = min(7.0, soporte_extra * 2.2)
+                    else:
+                        consenso_bonus = min(12.0, max(0.0, (peso_top4 - 1.0) * 3.0))
                     score_estudio = min(
                         100.0,
                         round(
-                            0.65 * mejor_score_por_estudio.get(eid, 0.0)
-                            + 0.35 * avg_pond
+                            0.65 * best_sv
+                            + 0.35 * avg_top4
                             + consenso_bonus,
                             2,
                         ),
                     )
+                    score_consenso_por_estudio[eid] = score_estudio
                     umbral_ganador_est = (
                         umbral_directo
                         if (es_manuscrito_sin_texto and usando_imagen_real)
                         else umbral_ganador
                     )
                     if (
-                        mejor_score_por_estudio.get(eid, 0.0) >= umbral_ganador_est
+                        best_sv >= umbral_ganador_est
                         or (cnt >= 2 and score_estudio >= umbral_consenso)
                     ):
                         estudios_elegibles.append((eid, score_estudio, peso_acc, cnt))
@@ -1548,10 +1701,19 @@ class OCRIntegrationService:
         patron_combo = None
         patron_combo_por_texto = False
         score_combo = 100.0
-        if not es_manuscrito_sin_texto:
+        if not skip_lexical:
             patron_combo, _ = cls._buscar_mejor_combo_para_texto(texto_norm, patrones_activos)
             if patron_combo:
-                patron_combo_por_texto = True
+                # Evitar que una batería auto-aprendida (no oficial) cuyo disparador coincide exactamente
+                # con el nombre de un único estudio del catálogo (ej. 'glucemia', 'urea', 'orina completa')
+                # contamine líneas limpias con estudios extra.
+                if not patron_combo.es_oficial and any(
+                    normalizar_texto_clinico(est.nombre) == texto_norm
+                    for est in estudios_activos
+                ):
+                    patron_combo = None
+                else:
+                    patron_combo_por_texto = True
 
         if not patron_combo and not paso0_gano_directo and (usando_imagen_real or firma_norm):
             mejor_combo_visual = None
@@ -1615,7 +1777,7 @@ class OCRIntegrationService:
 
         # Paso 2: Sub-segmentos y Alias Aprendidos (EstudioAliasAprendido) por texto y trazo visual
         segmentos_con_norm: List[Tuple[str, str]] = []
-        if not es_manuscrito_sin_texto:
+        if not skip_lexical:
             segmentos_evaluar = [raw_texto]
             if len(sub_segmentos) > 1:
                 segmentos_evaluar.extend(sub_segmentos)
@@ -1759,37 +1921,38 @@ class OCRIntegrationService:
                     default=0,
                 )
                 es_minoritario_ruidoso = (
-                    max_veces_grupo >= 3
+                    max_veces_grupo >= 2
                     and int(alias.veces_confirmado or 0) < max(2, max_veces_grupo // 2)
                     and alias.estado_revision != 'REVISADO_JEFA'
                     and score_alias_texto >= 82.0
                 )
+                if es_minoritario_ruidoso:
+                    continue
                 if (
                     score_alias_texto >= 95.0
-                    and not es_minoritario_ruidoso
                     and (alias.estado_revision == 'REVISADO_JEFA' or int(alias.veces_confirmado or 0) >= 2)
                 ):
                     estudios_texto_claro_ids.add(estudio.id)
                 if not paso0_gano_directo:
-                    if score_alias_texto >= 82.0 and not es_minoritario_ruidoso:
+                    if score_alias_texto >= 82.0:
                         estudios_texto_resueltos.add(estudio.id)
                     img_alias = alias.imagen_muestra or ''
-                    if img_alias and not es_minoritario_ruidoso:
+                    if img_alias:
                         _agregar_imagen_muestra(img_alias)
                         if not imagen_muestra_conocida and img_alias.strip() not in imagenes_negativas_excluidas:
                             imagen_muestra_conocida = img_alias
                         _registrar_imagen_secundaria(img_alias, [estudio.id], score_alias)
                     _registrar_candidato(
                         estudio=estudio,
-                        score=(min(score_alias, 74.0) if es_minoritario_ruidoso else score_alias),
+                        score=score_alias,
                         origen=origen_alias,
                         veces_confirmado=alias.veces_confirmado,
-                        imagen_muestra=('' if es_minoritario_ruidoso else img_alias),
-                        preseleccionado=(score_alias >= 85.0 and not es_minoritario_ruidoso),
+                        imagen_muestra=img_alias,
+                        preseleccionado=(score_alias >= 85.0),
                         segmento_key=seg_norm if len(sub_segmentos) > 1 and seg_norm != texto_norm else ''
                     )
 
-        if not paso0_gano_directo and es_manuscrito_sin_texto and (usando_imagen_real or firma_norm):
+        if not paso0_gano_directo and skip_lexical and (usando_imagen_real or firma_norm):
             umbral_alias_manuscrito = max(umbral_alias_visual, umbral_directo) if usando_imagen_real else umbral_alias_visual
             for alias in alias_activos:
                 estudio = alias.estudio
@@ -1840,16 +2003,63 @@ class OCRIntegrationService:
                             segmento_key=seg_norm if len(sub_segmentos) > 1 and seg_norm != texto_norm else ''
                         )
 
-        # Reconciliación híbrida: solo cuando OCR leyó texto claro (estudios_texto_claro_ids),
-        # priorizar recomendados por texto si Paso 0 no superó umbral_directo y filtrar trazos < 78% de otros estudios.
-        if not es_manuscrito_sin_texto and estudios_texto_claro_ids:
+        # Prioridad explícita de Lipidograma (100.0) en renglones que combinan HDL/LDL + Colesterol/Triglicéridos
+        if not skip_lexical and texto_norm:
+            palabras_linea_lip = [p for p in re.split(r'[\s/]+', texto_norm) if p]
+            es_linea_perfil_lipidico_completo = (
+                any(p in ('hdl', 'ldl') for p in palabras_linea_lip)
+                and any(
+                    p in ('colesterol', 'colest', 'trigliceridos', 'tg', 'lipidograma')
+                    for p in palabras_linea_lip
+                )
+            )
+            if es_linea_perfil_lipidico_completo:
+                lipidograma_cands = [
+                    eid for eid, c in candidatos_por_id.items()
+                    if normalizar_texto_clinico(c.get('nombre', '')) in ('lipidograma', 'perfil lipidico')
+                    and float(c.get('similitud_score', 0.0)) >= 96.0
+                ]
+                if lipidograma_cands:
+                    for lip_id in lipidograma_cands:
+                        candidatos_por_id[lip_id]['similitud_score'] = 100.0
+                        candidatos_por_id[lip_id]['preseleccionado'] = True
+                        estudios_texto_claro_ids.add(lip_id)
+                    vocab_lipidico = {
+                        'colesterol', 'colest', 'total', 'totales', 'hdl', 'ldl', 'vldl',
+                        'trigliceridos', 'triglicerido', 'tg', 'lipidograma', 'perfil', 'lipidico', 'lipidos',
+                    }
+                    linea_solo_lipidica = all(
+                        p in vocab_lipidico or p in STOPWORDS_MEDICAS
+                        for p in palabras_linea_lip
+                    )
+                    for eid_c in list(candidatos_por_id.keys()):
+                        if eid_c in lipidograma_cands:
+                            continue
+                        nom_c = normalizar_texto_clinico(candidatos_por_id[eid_c].get('nombre', ''))
+                        toks_c = set(re.split(r'[\s/()]+', nom_c))
+                        if linea_solo_lipidica or (toks_c & {'colesterol', 'trigliceridos', 'triglicerido', 'hdl', 'ldl'}):
+                            candidatos_por_id.pop(eid_c, None)
+                            estudios_texto_claro_ids.discard(eid_c)
+                    mejor_por_segmento = {
+                        sk: val for sk, val in mejor_por_segmento.items()
+                        if val[0] in candidatos_por_id
+                    }
+
+        # Reconciliación híbrida: cuando OCR leyó texto claro (estudios_texto_claro_ids),
+        # priorizar recomendados por texto si Paso 0 no superó umbral_directo y omitir
+        # trazos/candidatos visuales de baja confianza de estudios no relacionados.
+        if not skip_lexical and estudios_texto_claro_ids:
             if mejor_score_trazo < umbral_directo and top_score_estudio_paso0 < umbral_directo:
                 for eid_c, cand_c in list(candidatos_por_id.items()):
-                    if eid_c not in estudios_texto_claro_ids and (
-                        (cand_c.get('origen_deteccion') in ('MEMORIA_APRENDIDA', 'TRAZO_VISUAL') and cand_c.get('similitud_score', 0.0) < umbral_directo)
-                        or (eid_c in paso0_preseleccionados_debiles and cand_c.get('similitud_score', 0.0) < 86.0)
-                    ):
-                        cand_c['preseleccionado'] = False
+                    if eid_c not in estudios_texto_claro_ids:
+                        if cand_c.get('origen_deteccion') == 'TRAZO_VISUAL' and cand_c.get('similitud_score', 0.0) < umbral_directo:
+                            candidatos_por_id.pop(eid_c, None)
+                            continue
+                        if (
+                            (cand_c.get('origen_deteccion') == 'MEMORIA_APRENDIDA' and cand_c.get('similitud_score', 0.0) < umbral_directo)
+                            or (eid_c in paso0_preseleccionados_debiles and cand_c.get('similitud_score', 0.0) < 86.0)
+                        ):
+                            cand_c['preseleccionado'] = False
             if trazos_coincidentes:
                 trazos_filtrados = [
                     t for t in trazos_coincidentes
@@ -1874,7 +2084,7 @@ class OCRIntegrationService:
                         cand_seg['preseleccionado'] = True
 
         query_concept_tokens: Set[str] = set()
-        if not es_manuscrito_sin_texto and texto_norm:
+        if not skip_lexical and texto_norm:
             texto_pre_q = normalizar_texto_clinico(_normalizar_plus_ocr(raw_texto))
             toks_q = [t for t in re.split(r'[\s/]+', texto_pre_q or texto_norm) if t]
             for tok in toks_q:
@@ -1925,6 +2135,21 @@ class OCRIntegrationService:
             return (exact_code, compat_flag, concept_hits, starts_match, -extra_tokens)
 
         candidatos = list(candidatos_por_id.values())
+        if not skip_lexical and estudios_texto_claro_ids and any(
+            c['id_estudio'] in estudios_texto_claro_ids
+            and c.get('similitud_score', 0.0) >= 95.0
+            and _especificidad_candidato(c)[2] >= 1
+            for c in candidatos
+        ):
+            for c_chk in candidatos:
+                if (
+                    c_chk['id_estudio'] not in estudios_texto_claro_ids
+                    and c_chk.get('origen_deteccion') == 'MEMORIA_APRENDIDA'
+                    and int(c_chk.get('veces_confirmado') or 0) <= 1
+                    and _especificidad_candidato(c_chk)[2] == 0
+                ):
+                    c_chk['preseleccionado'] = False
+
         if multi_concepto_q and not es_renglon_multi_segmento and any(
             c['similitud_score'] >= 90.0
             and _especificidad_candidato(c)[1] == 1
@@ -1947,17 +2172,25 @@ class OCRIntegrationService:
             reverse=True
         )
 
-        umbral_presel = min(float(umbral_similitud), 72.0)
+        # Exp A: Respetar umbral_similitud configurado sin bajarlo artificialmente a 72.0
+        umbral_presel = float(umbral_similitud)
         if candidatos and not any(c['preseleccionado'] for c in candidatos):
             if candidatos[0]['similitud_score'] >= umbral_presel:
                 candidatos[0]['preseleccionado'] = True
 
         preseleccionados = [c for c in candidatos if c['preseleccionado']]
-        alternativos = (
-            [c for c in candidatos if not c['preseleccionado']]
-            if paso0_gano_directo
-            else [c for c in candidatos if not c['preseleccionado'] and c['similitud_score'] >= 55.0][:3]
+        resuelto_lexico_claro = (
+            not skip_lexical
+            and bool(estudios_texto_claro_ids)
+            and any(c['id_estudio'] in estudios_texto_claro_ids for c in preseleccionados)
         )
+        if paso0_gano_directo:
+            alternativos = [c for c in candidatos if not c['preseleccionado']]
+        elif resuelto_lexico_claro:
+            # Bloque resuelto con texto claro: evitar anexar alternativos débiles ruidosos
+            alternativos = []
+        else:
+            alternativos = [c for c in candidatos if not c['preseleccionado'] and c['similitud_score'] >= 55.0][:3]
         recomendados = preseleccionados + alternativos
 
         # Resolver imágenes históricas de Pasos 1/2 contra RecorteImagenEstudio para habilitar votación Bien/Mal
@@ -2053,15 +2286,13 @@ class OCRIntegrationService:
                         'metricas': dict(metricas_sec) if metricas_sec else {},
                     })
 
-        # Búsqueda secundaria visual sin tope de 1 estudio/recorte:
-        # trae todas las similitudes de la banda secundaria (> 35%–39.9% en OpenCV),
-        # restringidas por estudios_texto_claro_ids solo cuando el OCR leyó un estudio claro.
+        # Búsqueda secundaria visual (compatibilidad vhash; en OpenCV el piso único es 42.0%)
         if (usando_imagen_real or firma_norm) and candidatos_secundarios_paso0:
             elegidos_sec: List[Tuple[int, float, float, List[int], Dict[str, float]]] = []
             for rec_id_s, sv_s, score_base_s, est_ids_s, metricas_s in candidatos_secundarios_paso0:
                 if rec_id_s in recorte_ids_en_trazos:
                     continue
-                if not es_manuscrito_sin_texto and estudios_texto_claro_ids:
+                if not skip_lexical and estudios_texto_claro_ids:
                     if not (set(est_ids_s) & estudios_texto_claro_ids):
                         continue
                 elegidos_sec.append((rec_id_s, sv_s, score_base_s, est_ids_s, metricas_s))
@@ -2139,13 +2370,17 @@ class OCRIntegrationService:
             for eid_t, info_t in estudios_desde_trazos.items():
                 if eid_t in ids_en_recomendados:
                     continue
+                # En bloques resueltos claramente por texto, no anexar estudios visuales no relacionados de baja confianza
+                if resuelto_lexico_claro and eid_t not in estudios_texto_claro_ids and info_t['best_score'] < umbral_directo:
+                    continue
                 est_obj = estudios_por_id[eid_t]
+                score_trazo_est = score_consenso_por_estudio.get(eid_t, info_t['best_score'])
                 recomendados.append({
                     'id_estudio': est_obj.id,
                     'codigo_practica': est_obj.codigo_practica,
                     'nombre': est_obj.nombre,
                     'tipo_muestra': est_obj.tipo_muestra,
-                    'similitud_score': round(info_t['best_score'], 2),
+                    'similitud_score': round(float(score_trazo_est), 2),
                     'texto_detectado_origen': raw_texto,
                     'origen_deteccion': 'TRAZO_VISUAL',
                     'preseleccionado': False,
@@ -2277,13 +2512,16 @@ class OCRIntegrationService:
         cls,
         sugerencias: List[Dict[str, Any]],
         renglones: List[Dict[str, Any]] = None,
-        grafo_afinidad: Dict[int, Set[int]] = None
+        grafo_afinidad: Dict[int, Set[int]] = None,
+        cooc_veces: Optional[Dict[int, Dict[int, int]]] = None,
     ) -> None:
         """
-        Fase C: Desambiguación Contextual y Poda con Grafo Clínico.
+        Fase C: Desambiguación Contextual, Reranking Visual Exp D por Co-ocurrencia Real y Poda con Grafo Clínico.
         1. Identifica nodos ancla (>= 82% o de fuentes confiables).
-        2. Impulsa candidatos dudosos conectados con alta afinidad (>= 0.60).
-        3. Poda candidatos débiles (< 80% OCR_DIRECTO) desconectados del vecindario clínico del grafo.
+        2. Impulsa candidatos dudosos léxicos conectados con alta afinidad (>= 0.60).
+        3. Aplica reranking continuo log1p(veces_juntos) (max_boost=+6.0) sobre el pool visual (42%–75.9%),
+           anclado en estudios confiables + Top-6 candidatos visuales >= 48.0%.
+        4. Poda candidatos débiles (< 80% OCR_DIRECTO) desconectados del vecindario clínico del grafo.
         """
         anclas_set: Set[int] = {s['id_estudio'] for s in sugerencias if s['similitud_score'] >= 82.0}
         if renglones:
@@ -2300,66 +2538,160 @@ class OCRIntegrationService:
                     ):
                         anclas_set.add(rec['id_estudio'])
 
-        if not anclas_set:
-            return
-
         vecinos_grafo: Set[int] = set()
-        if grafo_afinidad:
+        if grafo_afinidad and anclas_set:
             for aid in anclas_set:
                 vecinos_grafo.update(grafo_afinidad.get(aid, set()))
 
-        try:
-            coocurrencias = list(
-                CoocurrenciaEstudio.objects.filter(
-                    estudio_a_id__in=list(anclas_set),
-                    indice_afinidad__gte=0.60
+        ids_con_alta_afinidad: Set[int] = set()
+        if anclas_set:
+            try:
+                coocurrencias = list(
+                    CoocurrenciaEstudio.objects.filter(
+                        estudio_a_id__in=list(anclas_set),
+                        indice_afinidad__gte=0.60
+                    )
                 )
-            )
-            ids_con_alta_afinidad = {c.estudio_b_id for c in coocurrencias}
-        except Exception:
-            ids_con_alta_afinidad = set()
+                ids_con_alta_afinidad = {c.estudio_b_id for c in coocurrencias}
+            except Exception:
+                ids_con_alta_afinidad = set()
 
         vecinos_validos = vecinos_grafo | ids_con_alta_afinidad
 
-        for sug in sugerencias:
-            if 55.0 <= sug['similitud_score'] < 85.0 and sug['id_estudio'] in ids_con_alta_afinidad:
-                sug['similitud_score'] = 88.0
-                sug['origen_deteccion'] = 'VALIDADO_POR_CONTEXTO'
-                sug['texto_detectado_origen'] += ' [Reforzado por co-ocurrencia clínica]'
+        if anclas_set:
+            for sug in sugerencias:
+                if 55.0 <= sug['similitud_score'] < 85.0 and sug['id_estudio'] in ids_con_alta_afinidad:
+                    sug['similitud_score'] = 88.0
+                    sug['origen_deteccion'] = 'VALIDADO_POR_CONTEXTO'
+                    sug['texto_detectado_origen'] += ' [Reforzado por co-ocurrencia clínica]'
 
         if renglones:
+            if anclas_set:
+                for renglon in renglones:
+                    if renglon.get('es_ruido_aprendido'):
+                        continue
+                    recs = renglon.get('recomendados', [])
+                    tenia_preseleccionado = any(r.get('preseleccionado') for r in recs)
+                    for rec in recs:
+                        if (
+                            55.0 <= rec.get('similitud_score', 0.0) < 85.0
+                            and rec['id_estudio'] in ids_con_alta_afinidad
+                            and not (
+                                rec.get('origen_deteccion') in ('MEMORIA_APRENDIDA', 'TRAZO_VISUAL')
+                                and not rec.get('preseleccionado')
+                            )
+                        ):
+                            rec['similitud_score'] = 88.0
+                            rec['origen_deteccion'] = 'VALIDADO_POR_CONTEXTO'
+                            if not tenia_preseleccionado:
+                                rec['preseleccionado'] = True
+                                tenia_preseleccionado = True
+
+                    # Poda por Grafo Clínico: evitar mostrar alternativos/alucinaciones débiles (< 80%) sin relación en el grafo
+                    if vecinos_validos:
+                        recs = [
+                            rec for rec in recs
+                            if not (
+                                rec.get('similitud_score', 0.0) < 80.0
+                                and rec.get('origen_deteccion', 'OCR_DIRECTO') == 'OCR_DIRECTO'
+                                and rec['id_estudio'] not in anclas_set
+                                and rec['id_estudio'] not in vecinos_validos
+                            )
+                        ]
+                    renglon['recomendados'] = recs
+
+            # Exp D: Reranking continuo ponderado por frecuencia real log1p(veces_juntos) sobre el pool visual
+            confident_scores: Dict[int, float] = {}
+            visual_pool_scores: Dict[int, float] = {}
+            for renglon in renglones:
+                if renglon.get('es_ruido_aprendido'):
+                    continue
+                for rec in renglon.get('recomendados', []):
+                    eid = rec['id_estudio']
+                    sc = float(rec.get('similitud_score', 0.0))
+                    origen = rec.get('origen_deteccion', 'OCR_DIRECTO')
+                    es_confiable = bool(
+                        rec.get('preseleccionado')
+                        or origen in ('COMBO_RUTINA', 'VISION_IA', 'VALIDADO_POR_CONTEXTO')
+                        or (origen == 'MEMORIA_APRENDIDA' and sc >= 78.0)
+                        or (origen == 'OCR_DIRECTO' and sc >= 80.0)
+                        or (origen == 'TRAZO_VISUAL' and sc >= 76.0)
+                    )
+                    if es_confiable:
+                        confident_scores[eid] = max(confident_scores.get(eid, 0.0), sc)
+                    elif origen == 'TRAZO_VISUAL':
+                        visual_pool_scores[eid] = max(visual_pool_scores.get(eid, 0.0), sc)
+
+            if visual_pool_scores:
+                if cooc_veces is None:
+                    cooc_veces = {}
+                    try:
+                        for a_id, b_id, vj in CoocurrenciaEstudio.objects.values_list(
+                            'estudio_a_id', 'estudio_b_id', 'veces_juntos'
+                        ):
+                            vj_int = int(vj or 0)
+                            if vj_int > 0:
+                                cooc_veces.setdefault(a_id, {})[b_id] = max(cooc_veces.get(a_id, {}).get(b_id, 0), vj_int)
+                                cooc_veces.setdefault(b_id, {})[a_id] = max(cooc_veces.get(b_id, {}).get(a_id, 0), vj_int)
+                    except Exception:
+                        cooc_veces = {}
+
+                if cooc_veces:
+                    combined_scores: Dict[int, float] = dict(visual_pool_scores)
+                    for eid, sc in confident_scores.items():
+                        combined_scores[eid] = max(combined_scores.get(eid, 0.0), sc)
+
+                    ranked_combined = sorted(combined_scores.items(), key=lambda kv: kv[1], reverse=True)
+                    top6_anchors = [eid for eid, sc in ranked_combined[:6] if sc >= 48.0]
+                    anchor_ids_list: List[int] = list(dict.fromkeys(list(confident_scores.keys()) + top6_anchors))
+                    if not anchor_ids_list:
+                        anchor_ids_list = [eid for eid, _ in ranked_combined[:min(3, len(ranked_combined))]]
+
+                    if anchor_ids_list:
+                        max_boost = 6.0
+                        log_norm_denom = math.log1p(30.0)
+                        boost_por_estudio: Dict[int, float] = {}
+                        for eid in visual_pool_scores:
+                            if eid in confident_scores:
+                                continue
+                            vals: List[float] = []
+                            for aid in anchor_ids_list:
+                                if aid == eid:
+                                    continue
+                                vj = int(cooc_veces.get(aid, {}).get(eid, 0))
+                                if vj > 0:
+                                    vals.append(min(1.0, math.log1p(vj) / log_norm_denom))
+                                else:
+                                    vals.append(0.0)
+                            if not vals:
+                                continue
+                            coh = sum(vals) / float(len(vals))
+                            boost = max_boost * coh
+                            if len(anchor_ids_list) >= 3 and coh == 0.0:
+                                boost = -2.5
+                            boost_por_estudio[eid] = boost
+
+                        if boost_por_estudio:
+                            for renglon in renglones:
+                                if renglon.get('es_ruido_aprendido'):
+                                    continue
+                                for rec in renglon.get('recomendados', []):
+                                    eid = rec['id_estudio']
+                                    if (
+                                        eid in boost_por_estudio
+                                        and rec.get('origen_deteccion') == 'TRAZO_VISUAL'
+                                        and not rec.get('preseleccionado')
+                                    ):
+                                        base_sc = float(rec.get('similitud_score', 0.0))
+                                        rec['similitud_score'] = round(
+                                            max(0.0, min(75.9, base_sc + boost_por_estudio[eid])),
+                                            2,
+                                        )
+
             for renglon in renglones:
                 if renglon.get('es_ruido_aprendido'):
                     continue
                 recs = renglon.get('recomendados', [])
-                tenia_preseleccionado = any(r.get('preseleccionado') for r in recs)
-                for rec in recs:
-                    if (
-                        55.0 <= rec.get('similitud_score', 0.0) < 85.0
-                        and rec['id_estudio'] in ids_con_alta_afinidad
-                        and not (
-                            rec.get('origen_deteccion') in ('MEMORIA_APRENDIDA', 'TRAZO_VISUAL')
-                            and not rec.get('preseleccionado')
-                        )
-                    ):
-                        rec['similitud_score'] = 88.0
-                        rec['origen_deteccion'] = 'VALIDADO_POR_CONTEXTO'
-                        if not tenia_preseleccionado:
-                            rec['preseleccionado'] = True
-                            tenia_preseleccionado = True
-
-                # Poda por Grafo Clínico: evitar mostrar alternativos/alucinaciones débiles (< 80%) sin relación en el grafo
-                if vecinos_validos:
-                    recs = [
-                        rec for rec in recs
-                        if not (
-                            rec.get('similitud_score', 0.0) < 80.0
-                            and rec.get('origen_deteccion', 'OCR_DIRECTO') == 'OCR_DIRECTO'
-                            and rec['id_estudio'] not in anclas_set
-                            and rec['id_estudio'] not in vecinos_validos
-                        )
-                    ]
-
                 recs.sort(
                     key=lambda c: (
                         1 if c.get('preseleccionado') else 0,
@@ -2369,6 +2701,128 @@ class OCRIntegrationService:
                     reverse=True
                 )
                 renglon['recomendados'] = recs
+
+    @classmethod
+    def _podar_shortlist_visual_receta(
+        cls,
+        renglones: List[Dict[str, Any]],
+        max_shortlist: Optional[int] = None,
+    ) -> None:
+        """
+        Exp D: Tope de shortlist visual a nivel receta (`OCR_VISUAL_SHORTLIST_CAP`) y poda coherente
+        de `recomendados` y `trazos_coincidentes`:
+        - Conserva SIEMPRE el 100% de los estudios confiables (léxicos claros, COMBO_RUTINA,
+          MEMORIA_APRENDIDA fuerte, VISION_IA, VALIDADO_POR_CONTEXTO o TRAZO_VISUAL >= 76%).
+        - Completa hasta `max_shortlist` con los mejores estudios del pool visual (42%–75.9%)
+          ordenados por puntaje post co-ocurrencia.
+        - Filtra `recomendados` y `trazos_coincidentes` en cada renglón para mantener solo trazos
+          que respaldan estudios sobrevivientes (evitando re-inyección en el frontend).
+        """
+        if not renglones:
+            return
+        if max_shortlist is None:
+            raw_cap = getattr(settings, 'OCR_VISUAL_SHORTLIST_CAP', 20)
+            max_shortlist = int(raw_cap) if raw_cap is not None else 20
+
+        confident_ids: Set[int] = set()
+        visual_only_best: Dict[int, float] = {}
+        non_visual_ids: Set[int] = set()
+
+        for renglon in renglones:
+            if renglon.get('es_ruido_aprendido'):
+                continue
+            for rec in renglon.get('recomendados', []):
+                eid = rec['id_estudio']
+                sc = float(rec.get('similitud_score', 0.0))
+                origen = rec.get('origen_deteccion', 'OCR_DIRECTO')
+                es_confiable = bool(
+                    rec.get('preseleccionado')
+                    or origen in ('COMBO_RUTINA', 'VISION_IA', 'VALIDADO_POR_CONTEXTO')
+                    or (origen == 'MEMORIA_APRENDIDA' and sc >= 78.0)
+                    or (origen == 'OCR_DIRECTO' and sc >= 80.0)
+                    or (origen == 'TRAZO_VISUAL' and sc >= 76.0)
+                )
+                if es_confiable:
+                    confident_ids.add(eid)
+                elif origen == 'TRAZO_VISUAL':
+                    visual_only_best[eid] = max(visual_only_best.get(eid, 0.0), sc)
+                else:
+                    non_visual_ids.add(eid)
+
+        for eid in confident_ids:
+            visual_only_best.pop(eid, None)
+
+        surviving_ids: Set[int] = set(confident_ids) | set(non_visual_ids)
+        if max_shortlist > 0:
+            ranked_visual = sorted(
+                visual_only_best.items(),
+                key=lambda kv: (kv[1], -kv[0]),
+                reverse=True,
+            )
+            for eid, _ in ranked_visual:
+                if len(surviving_ids) >= max_shortlist:
+                    break
+                surviving_ids.add(eid)
+        else:
+            surviving_ids.update(visual_only_best.keys())
+
+        for renglon in renglones:
+            if renglon.get('es_ruido_aprendido'):
+                continue
+            recs = renglon.get('recomendados', [])
+            recs_filtrados = [
+                rec for rec in recs
+                if rec['id_estudio'] in surviving_ids
+                or rec.get('origen_deteccion') != 'TRAZO_VISUAL'
+            ]
+            renglon['recomendados'] = recs_filtrados
+            renglon_valid_ids = {rec['id_estudio'] for rec in recs_filtrados}
+
+            trazos = renglon.get('trazos_coincidentes') or []
+            if trazos:
+                trazos_filtrados: List[Dict[str, Any]] = []
+                for trazo in trazos:
+                    eids_t = list(trazo.get('estudios_ids') or [])
+                    nombres_t = list(trazo.get('estudios_nombres') or [])
+                    if len(nombres_t) < len(eids_t):
+                        nombres_t.extend([''] * (len(eids_t) - len(nombres_t)))
+                    pares_vivos = [
+                        (eid, nom)
+                        for eid, nom in zip(eids_t, nombres_t)
+                        if eid in surviving_ids and eid in renglon_valid_ids
+                    ]
+                    if not pares_vivos:
+                        continue
+                    trazo_limpio = dict(trazo)
+                    trazo_limpio['estudios_ids'] = [p[0] for p in pares_vivos]
+                    trazo_limpio['estudios_nombres'] = [p[1] for p in pares_vivos]
+                    trazos_filtrados.append(trazo_limpio)
+
+                # Acotar trazos por renglón cuando hay múltiples estudios para mantener el JSON compacto
+                # (preservando siempre los 2 mejores trazos por cada estudio vivo y sin recortar si <= 24)
+                if len(trazos_filtrados) > 24:
+                    trazos_seleccionados: List[Dict[str, Any]] = []
+                    ids_sel: Set[int] = set()
+                    conteo_por_est: Dict[int, int] = {}
+                    for t in trazos_filtrados:
+                        eids_t = t['estudios_ids']
+                        if any(conteo_por_est.get(eid, 0) < 2 for eid in eids_t):
+                            trazos_seleccionados.append(t)
+                            ids_sel.add(t['recorte_id'])
+                            for eid in eids_t:
+                                conteo_por_est[eid] = conteo_por_est.get(eid, 0) + 1
+                    for t in trazos_filtrados:
+                        if len(trazos_seleccionados) >= 24:
+                            break
+                        if t['recorte_id'] not in ids_sel:
+                            trazos_seleccionados.append(t)
+                            ids_sel.add(t['recorte_id'])
+                    trazos_filtrados = trazos_seleccionados
+
+                renglon['trazos_coincidentes'] = trazos_filtrados
+                if not trazos_filtrados and not recs_filtrados:
+                    renglon['imagen_muestra_conocida'] = ''
+                    renglon['imagenes_muestra_conocidas'] = []
 
     @classmethod
     def obtener_sugerencias_contextuales(
@@ -2436,7 +2890,7 @@ class OCRIntegrationService:
         """
         Retorna la lista ordenada y deduplicada de modelos Gemini configurados en OCR_VISION_MODEL.
         Si OCR_VISION_MODEL está vacío o no definido, retorna la cascada por defecto
-        (gemini-3.8-flash -> gemini-3.7-flash -> gemini-2.5-flash).
+        (gemini-3.1-flash-lite -> gemini-3.5-flash-lite -> gemini-3.8-flash).
         """
         raw = getattr(settings, 'OCR_VISION_MODEL', None)
         if isinstance(raw, str):
@@ -2459,7 +2913,7 @@ class OCRIntegrationService:
 
     @classmethod
     def _resolver_modelo_gemini(cls) -> str:
-        """Retorna el modelo Gemini primario configurado (gemini-3.8-flash por defecto)."""
+        """Retorna el modelo Gemini primario configurado (gemini-3.1-flash-lite por defecto)."""
         return cls._resolver_modelos_gemini()[0]
 
     @staticmethod
@@ -2483,7 +2937,7 @@ class OCRIntegrationService:
         response_schema: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str, str]:
         """
-        Consulta la API de Gemini usando el modelo primario (gemini-3.8-flash por defecto),
+        Consulta la API de Gemini usando el modelo primario (gemini-3.1-flash-lite por defecto),
         con reintento ante HTTP 503 y cascada configurable de modelos ante fallos recuperables.
         Retorna (raw_content, error_ia, modelo_usado).
         """
@@ -2639,7 +3093,7 @@ class OCRIntegrationService:
         """
         Asistente híbrido opcional (Gemini IA / Groq / Ollama) que interpreta recortes
         manuscritos cursivos cuando la memoria local y PaddleOCR no alcanzan certeza suficiente.
-        Para Gemini usa gemini-3.8-flash por defecto con reintento ante 503 y cascada configurable.
+        Para Gemini usa gemini-3.1-flash-lite por defecto con reintento ante 503 y cascada configurable.
         """
         if not recortes_dudosos:
             return {}
@@ -2763,6 +3217,7 @@ class OCRIntegrationService:
         List[Tuple[int, Any]],
         Dict[int, List[Tuple[int, str]]],
         Dict[str, float],
+        Dict[int, Dict[int, int]],
     ]:
         """Carga baterías, descartes, alias, estudios, índice de recortes, negativos, pesos y grafo clínico."""
         try:
@@ -2943,12 +3398,18 @@ class OCRIntegrationService:
                     for b_id in ids_patron:
                         if a_id != b_id:
                             vecinos.add(b_id)
+        cooc_veces: Dict[int, Dict[int, int]] = {}
         try:
-            for a_id, b_id in CoocurrenciaEstudio.objects.filter(indice_afinidad__gte=0.50).values_list(
-                'estudio_a_id', 'estudio_b_id'
+            for a_id, b_id, veces_j, aff in CoocurrenciaEstudio.objects.values_list(
+                'estudio_a_id', 'estudio_b_id', 'veces_juntos', 'indice_afinidad'
             ):
-                grafo_afinidad.setdefault(a_id, set()).add(b_id)
-                grafo_afinidad.setdefault(b_id, set()).add(a_id)
+                vj_int = int(veces_j or 0)
+                if vj_int > 0:
+                    cooc_veces.setdefault(a_id, {})[b_id] = max(cooc_veces.get(a_id, {}).get(b_id, 0), vj_int)
+                    cooc_veces.setdefault(b_id, {})[a_id] = max(cooc_veces.get(b_id, {}).get(a_id, 0), vj_int)
+                if float(aff or 0.0) >= 0.50:
+                    grafo_afinidad.setdefault(a_id, set()).add(b_id)
+                    grafo_afinidad.setdefault(b_id, set()).add(a_id)
         except Exception as e:
             logger.warning("No se pudo construir aristas de CoocurrenciaEstudio para grafo: %s", e)
 
@@ -2964,6 +3425,7 @@ class OCRIntegrationService:
             descartes_preparados,
             negativos_por_recorte,
             pesos_visuales,
+            cooc_veces,
         )
 
     @classmethod
@@ -2988,6 +3450,7 @@ class OCRIntegrationService:
             pares_descartados,
             alias_activos,
             estudios_activos,
+            _,
             _,
             _,
             _,
@@ -3085,7 +3548,7 @@ class OCRIntegrationService:
         """
         Interpreta en contexto completo la imagen única saneada de la receta (diagnóstico presuntivo +
         lista manuscrita + indicaciones de muestra, con datos filiatorios y firma tapados/recortados)
-        usando gemini-3.8-flash como modelo primario con reintento ante HTTP 503 y cascada configurable.
+        usando gemini-3.1-flash-lite como modelo primario con reintento ante HTTP 503 y cascada configurable.
         """
         modelo_unico = cls._resolver_modelo_gemini()
         mime_type, b64_data = cls._extraer_mime_y_base64(imagen_contextual)
@@ -3119,6 +3582,7 @@ class OCRIntegrationService:
             pares_descartados,
             alias_activos,
             estudios_activos,
+            _,
             _,
             _,
             _,
@@ -3396,6 +3860,7 @@ class OCRIntegrationService:
             descartes_preparados,
             negativos_por_recorte,
             pesos_visuales,
+            cooc_veces,
         ) = cls._cargar_contexto_mapeo()
 
         renglones: List[Dict[str, Any]] = []
@@ -3501,8 +3966,16 @@ class OCRIntegrationService:
                         'recomendados': merged_recs
                     }
 
-        # Boosting contextual y poda con Grafo Clínico sobre los candidatos por renglón
-        cls.aplicar_boosting_contextual([], renglones=renglones, grafo_afinidad=grafo_afinidad)
+        # Boosting contextual, reranking visual por co-ocurrencia real (Exp D) y poda con Grafo Clínico
+        cls.aplicar_boosting_contextual(
+            [],
+            renglones=renglones,
+            grafo_afinidad=grafo_afinidad,
+            cooc_veces=cooc_veces,
+        )
+
+        # Tope de shortlist visual a nivel receta (OCR_VISUAL_SHORTLIST_CAP) y poda coherente de trazos
+        cls._podar_shortlist_visual_receta(renglones)
 
         # Consolidar lista plana de sugerencias deduplicadas manteniendo retrocompatibilidad
         sugerencias_por_id: Dict[int, Dict[str, Any]] = {}

@@ -41,7 +41,7 @@ class Settings:
     OCR_SIMILARITY_THRESHOLD: int = env.int('OCR_SIMILARITY_THRESHOLD', default=80)
     OCR_VISION_API_KEY: str = env('OCR_VISION_API_KEY', default=env('GEMINI_API_KEY', default=''))
     OCR_VISION_PROVIDER: str = env('OCR_VISION_PROVIDER', default='gemini')
-    OCR_VISION_MODEL: str = env('OCR_VISION_MODEL', default='gemini-3.8-flash,gemini-3.7-flash,gemini-2.5-flash')
+    OCR_VISION_MODEL: str = env('OCR_VISION_MODEL', default='gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash')
     OCR_VISION_RETRY_DELAY_SECONDS: float = env.float('OCR_VISION_RETRY_DELAY_SECONDS', default=0.8)
     OCR_VISION_OLLAMA_URL: str = env('OCR_VISION_OLLAMA_URL', default='http://localhost:11434')
     OCR_VISION_TIMEOUT_SECONDS: float = env.float('OCR_VISION_TIMEOUT_SECONDS', default=20.0)

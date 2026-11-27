@@ -397,7 +397,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertIn(est_col.id, ids_siglas)
         self.assertIn(est_tg.id, ids_siglas)
 
-    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-2.5-flash')
+    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
     @patch('requests.post')
     def test_asistente_vision_ia_resuelve_bloque_cursivo_dudoso(self, mock_post):
         """Valida que el conector opcional Gemini resuelva bloques dudosos con recorte sin romper el flujo local."""
@@ -435,7 +435,7 @@ class OCRIntegrationTestCase(TestCase):
         mock_post.assert_called_once()
         called_url = mock_post.call_args[0][0]
         self.assertIn('generativelanguage.googleapis.com', called_url)
-        self.assertIn('gemini-2.5-flash', called_url)
+        self.assertIn('gemini-3.1-flash-lite', called_url)
 
         renglon_ai = mapeo['renglones'][1]
         self.assertEqual(renglon_ai['texto_renglon'], 'Hepatograma')
@@ -519,7 +519,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertGreaterEqual(sim_shift, 95.0)
         self.assertLess(sim_distinto, 60.0)
 
-    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-2.5-flash')
+    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
     @patch('requests.post')
     def test_endpoint_interpretar_recortes_bajo_demanda_y_memorizacion_posterior(self, mock_post):
         """Valida consulta grupal explícita /app/ocr/interpretar-recortes/ y memorización local al confirmar."""
@@ -705,7 +705,7 @@ class OCRIntegrationTestCase(TestCase):
         for r in recs:
             self.assertEqual(r['origen_deteccion'], 'TRAZO_VISUAL')
 
-    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.5-flash')
+    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
     @patch('requests.post')
     def test_descarte_visual_vhash_26_grafo_clinico_y_gemini_dual(self, mock_post):
         """Valida descarte por imagen (es_descarte=True), firma 26-hex, poda por grafo y respuesta dual Gemini."""
@@ -1850,30 +1850,30 @@ class OCRIntegrationTestCase(TestCase):
             self.assertNotIn(dist.id, ids_sug)
 
     @override_settings(
-        OCR_VISION_API_KEY='test-gemini-38-key',
+        OCR_VISION_API_KEY='test-gemini-3x-key',
         OCR_VISION_PROVIDER='gemini',
-        OCR_VISION_MODEL='gemini-3.8-flash,gemini-3.7-flash,gemini-2.5-flash',
+        OCR_VISION_MODEL='gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash',
         OCR_VISION_RETRY_DELAY_SECONDS=0,
     )
     @patch('app.services.ocr_service.requests.post')
-    def test_gemini_modelo_3_8_flash_reintento_503_y_cascada_fallback(self, mock_post):
-        """Valida resolución por defecto gemini-3.8-flash, reintento ante 503, cascada de fallback, aborto en 401/403 y agotamiento."""
+    def test_gemini_modelo_3_x_reintento_503_y_cascada_fallback(self, mock_post):
+        """Valida resolución por defecto gemini-3.1-flash-lite, reintento ante 503, cascada de fallback (503/429/404), aborto en 401/403 y agotamiento."""
         # 1. Resolución de modelos por defecto, vacío/None y modelo único explícito
-        self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.8-flash')
+        self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.1-flash-lite')
         self.assertEqual(
             OCRIntegrationService._resolver_modelos_gemini(),
-            ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'],
+            ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'],
         )
         for empty_val in ('', None):
             with override_settings(OCR_VISION_MODEL=empty_val):
-                self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.8-flash')
+                self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.1-flash-lite')
                 self.assertEqual(
                     OCRIntegrationService._resolver_modelos_gemini(),
-                    ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'],
+                    ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'],
                 )
-        with override_settings(OCR_VISION_MODEL='gemini-2.5-flash'):
-            self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-2.5-flash')
-            self.assertEqual(OCRIntegrationService._resolver_modelos_gemini(), ['gemini-2.5-flash'])
+        with override_settings(OCR_VISION_MODEL='gemini-3.5-flash-lite'):
+            self.assertEqual(OCRIntegrationService._resolver_modelo_gemini(), 'gemini-3.5-flash-lite')
+            self.assertEqual(OCRIntegrationService._resolver_modelos_gemini(), ['gemini-3.5-flash-lite'])
 
         def _mock_status(code):
             resp = MagicMock()
@@ -1905,7 +1905,7 @@ class OCRIntegrationTestCase(TestCase):
         crop_ctx = self._build_handwritten_webp('hemograma', thickness=2, scale=1.0)
         contexto = [{'indice': 0, 'texto_ocr': 'hmg'}]
 
-        # 2. Reintento en mismo modelo ante HTTP 503 (1er 503 -> 2do 200 en gemini-3.8-flash)
+        # 2. Reintento en mismo modelo ante HTTP 503 (1er 503 -> 2do 200 en gemini-3.1-flash-lite)
         mock_post.reset_mock()
         mock_post.side_effect = [_mock_status(503), _mock_ok()]
         res_retry = OCRIntegrationService.interpretar_receta_contextual(
@@ -1914,14 +1914,14 @@ class OCRIntegrationTestCase(TestCase):
         )
         self.assertEqual(mock_post.call_count, 2)
         self.assertTrue(all(
-            'models/gemini-3.8-flash:generateContent' in call[0][0]
+            'models/gemini-3.1-flash-lite:generateContent' in call[0][0]
             for call in mock_post.call_args_list
         ))
-        self.assertEqual(res_retry['modelo_usado'], 'gemini-3.8-flash')
+        self.assertEqual(res_retry['modelo_usado'], 'gemini-3.1-flash-lite')
         self.assertEqual(res_retry['error_ia'], '')
         self.assertEqual(len(res_retry['resultados']), 1)
 
-        # 3. Cascada de fallback entre modelos: 3.8 (503 x2) -> 3.7 (429) -> 2.5 (200)
+        # 3a. Cascada de fallback entre modelos: 3.1-flash-lite (503 x2) -> 3.5-flash-lite (429) -> 3.8-flash (200)
         mock_post.reset_mock()
         mock_post.side_effect = [
             _mock_status(503),
@@ -1937,12 +1937,27 @@ class OCRIntegrationTestCase(TestCase):
         urls_cascade = [call[0][0] for call in mock_post.call_args_list]
         for url, expected_model in zip(
             urls_cascade,
-            ('gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'),
+            ('gemini-3.1-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'),
         ):
             self.assertIn(f'models/{expected_model}:generateContent', url)
-        self.assertEqual(res_cascade['modelo_usado'], 'gemini-2.5-flash')
+        self.assertEqual(res_cascade['modelo_usado'], 'gemini-3.8-flash')
         self.assertEqual(res_cascade['error_ia'], '')
         self.assertEqual(len(res_cascade['resultados']), 1)
+
+        # 3b. Cascada de fallback inmediata ante HTTP 404: 3.1-flash-lite (404) -> 3.5-flash-lite (200)
+        mock_post.reset_mock()
+        mock_post.side_effect = [_mock_status(404), _mock_ok()]
+        res_404 = OCRIntegrationService.interpretar_receta_contextual(
+            imagen_contextual=crop_ctx,
+            contexto_renglones=contexto,
+        )
+        self.assertEqual(mock_post.call_count, 2)
+        urls_404 = [call[0][0] for call in mock_post.call_args_list]
+        self.assertIn('models/gemini-3.1-flash-lite:generateContent', urls_404[0])
+        self.assertIn('models/gemini-3.5-flash-lite:generateContent', urls_404[1])
+        self.assertEqual(res_404['modelo_usado'], 'gemini-3.5-flash-lite')
+        self.assertEqual(res_404['error_ia'], '')
+        self.assertEqual(len(res_404['resultados']), 1)
 
         # 4. Aborto inmediato en 401 y 403 (sin reintento ni fallback)
         for status_code in (401, 403):
@@ -1954,8 +1969,8 @@ class OCRIntegrationTestCase(TestCase):
                 contexto_renglones=contexto,
             )
             self.assertEqual(mock_post.call_count, 1)
-            self.assertIn('models/gemini-3.8-flash:generateContent', mock_post.call_args[0][0])
-            self.assertEqual(res_auth['modelo_usado'], 'gemini-3.8-flash')
+            self.assertIn('models/gemini-3.1-flash-lite:generateContent', mock_post.call_args[0][0])
+            self.assertEqual(res_auth['modelo_usado'], 'gemini-3.1-flash-lite')
             self.assertIn(str(status_code), res_auth['error_ia'])
             self.assertEqual(res_auth['resultados'], [])
             self.assertEqual(res_auth['renglones_nuevos'], [])
@@ -1972,7 +1987,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual(res_503_all['resultados'], [])
         self.assertEqual(res_503_all['renglones_nuevos'], [])
         self.assertIn('503', res_503_all['error_ia'])
-        for expected_model in ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'):
+        for expected_model in ('gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'):
             self.assertIn(expected_model, res_503_all['error_ia'])
 
         # 5b. Todos los modelos agotados con Timeout (1 intento c/u = 3 llamadas)
@@ -1986,13 +2001,13 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual(res_timeout_all['resultados'], [])
         self.assertEqual(res_timeout_all['renglones_nuevos'], [])
         self.assertIn('Tiempo de espera', res_timeout_all['error_ia'])
-        for expected_model in ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-2.5-flash'):
+        for expected_model in ('gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'):
             self.assertIn(expected_model, res_timeout_all['error_ia'])
 
     @override_settings(
-        OCR_VISION_API_KEY='test-gemini-38-key',
+        OCR_VISION_API_KEY='test-gemini-3x-key',
         OCR_VISION_PROVIDER='gemini',
-        OCR_VISION_MODEL='gemini-3.8-flash,gemini-3.7-flash,gemini-2.5-flash',
+        OCR_VISION_MODEL='gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash',
         OCR_VISION_RETRY_DELAY_SECONDS=0,
     )
     @patch('app.services.ocr_service.requests.post')
@@ -2077,7 +2092,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         mock_post.assert_called_once()
         called_url = mock_post.call_args[0][0]
-        self.assertIn('models/gemini-3.8-flash:generateContent', called_url)
+        self.assertIn('models/gemini-3.1-flash-lite:generateContent', called_url)
 
         payload_sent = mock_post.call_args[1]['json']
         sent_prompt = payload_sent['contents'][0]['parts'][0]['text']
@@ -2093,7 +2108,7 @@ class OCRIntegrationTestCase(TestCase):
 
         payload = resp.json()
         self.assertEqual(payload['error_ia'], '')
-        self.assertEqual(payload['modelo_usado'], 'gemini-3.8-flash')
+        self.assertEqual(payload['modelo_usado'], 'gemini-3.1-flash-lite')
         self.assertEqual(payload['diagnostico_detectado'], 'baja masa nefronal')
         self.assertEqual(payload['notas_muestra'], 'orina muestra aislada')
         self.assertEqual(len(payload['resultados']), 1)
@@ -2112,7 +2127,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertIsNotNone(audit)
         self.assertEqual(audit.resultado, ResultadoAuditoria.EXITO)
         self.assertEqual(audit.metadata.get('modo'), 'receta_contextual_ia')
-        self.assertEqual(audit.metadata.get('motor_ia'), 'gemini-3.8-flash')
+        self.assertEqual(audit.metadata.get('motor_ia'), 'gemini-3.1-flash-lite')
 
     def test_trazos_sin_tope_seis_y_trae_estudios_de_trazos_coincidentes(self):
         """Valida que no exista tope fijo de 6 trazos por renglón y que sus estudios pasen a recomendados."""
@@ -2219,7 +2234,7 @@ class OCRIntegrationTestCase(TestCase):
             self.assertEqual([t['recorte_id'] for t in r_claro['trazos_coincidentes']], [rec_hemo.id])
 
     def test_busqueda_secundaria_mayor_35_trae_todas_las_similitudes_multiples_estudios(self):
-        """En banda secundaria (> 35%–39.9%) retorna todas las similitudes entre múltiples estudios y filtra <= 35%."""
+        """Con piso unificado OpenCV >= 42.0% (Exp D), retorna todas las similitudes >= 42% entre múltiples estudios y filtra < 42%."""
         VisualMatcherService.limpiar_cache()
         client = self._crear_cliente_ocr(email='sec_band_all@hospital.local', dni=99110093)
 
@@ -2227,7 +2242,7 @@ class OCRIntegrationTestCase(TestCase):
         crop_h2 = self._build_handwritten_webp('Hemograma 2', thickness=3, scale=1.02)
         crop_g1 = self._build_handwritten_webp('Glucemia 1', thickness=2, scale=1.0)
         crop_u1 = self._build_handwritten_webp('Orina 1', thickness=2, scale=1.0)
-        crop_ruido = self._build_handwritten_webp('Ruido 34', thickness=2, scale=1.0)
+        crop_ruido = self._build_handwritten_webp('Ruido 39', thickness=2, scale=1.0)
         crop_query = self._build_handwritten_webp('Garabato', thickness=2, scale=1.0)
 
         client.post(
@@ -2249,19 +2264,19 @@ class OCRIntegrationTestCase(TestCase):
         rec_u1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_u1)
         rec_ruido = RecorteImagenEstudio.objects.get(imagen_muestra=crop_ruido)
 
-        det_dummy = {'hog_cos': 0.35, 'chamfer_sim': 0.38, 'min_zone_chamfer': 0.30, 'ncc_sim': 0.25, 'ar_diff': 0.15}
+        det_dummy = {'hog_cos': 0.45, 'chamfer_sim': 0.46, 'min_zone_chamfer': 0.40, 'ncc_sim': 0.35, 'ar_diff': 0.15}
         with patch.object(
             VisualMatcherService,
             'buscar_mejores_coincidencias_detallado',
             return_value={
-                rec_h1.id: (39.0, det_dummy),
-                rec_h2.id: (37.5, det_dummy),
-                rec_g1.id: (36.2, det_dummy),
-                rec_u1.id: (35.5, det_dummy),
-                rec_ruido.id: (34.0, det_dummy),
+                rec_h1.id: (48.0, det_dummy),
+                rec_h2.id: (45.5, det_dummy),
+                rec_g1.id: (43.2, det_dummy),
+                rec_u1.id: (42.0, det_dummy),
+                rec_ruido.id: (39.0, det_dummy),
             },
         ):
-            # 1. Con texto ruidoso ('oasdjas') devuelve los 4 trazos > 35% (excluye 34%) y los 3 estudios
+            # 1. Con texto ruidoso ('oasdjas') devuelve los 4 trazos >= 42% (excluye 39%) y los 3 estudios
             resp_all = client.post(
                 '/app/ocr/escanear-receta/',
                 {
@@ -2285,7 +2300,7 @@ class OCRIntegrationTestCase(TestCase):
                     self.assertFalse(r['preseleccionado'])
                     self.assertEqual(r['origen_deteccion'], 'TRAZO_VISUAL')
 
-            # 2. Con texto claro ('Hemograma') devuelve TODOS los trazos secundarios > 35% de Hemograma (h1 y h2)
+            # 2. Con texto claro ('Hemograma') devuelve solo los trazos >= 42% de Hemograma (h1 y h2) sin otros estudios
             resp_hemo = client.post(
                 '/app/ocr/escanear-receta/',
                 {
@@ -2298,6 +2313,7 @@ class OCRIntegrationTestCase(TestCase):
             self.assertEqual(resp_hemo.status_code, status.HTTP_200_OK)
             r_hemo = resp_hemo.json()['renglones'][0]
             self.assertEqual({t['recorte_id'] for t in r_hemo['trazos_coincidentes']}, {rec_h1.id, rec_h2.id})
+            self.assertEqual([r['id_estudio'] for r in r_hemo['recomendados']], [self.estudio_hemo.id])
 
     def test_escanear_receta_deduplicar_imagenes_reduce_payload_sin_perder_trazos(self):
         """Valida que deduplicar_imagenes=True envíe cada Base64 una única vez en imagenes_recortes."""
@@ -2534,11 +2550,11 @@ class OCRIntegrationTestCase(TestCase):
         self.assertTrue(fb_sec['success'])
         rec_sec_obj = RecorteImagenEstudio.objects.get(imagen_muestra=crop_sec)
 
-        det_dummy = {'hog_cos': 0.35, 'chamfer_sim': 0.38, 'min_zone_chamfer': 0.30, 'ncc_sim': 0.25, 'ar_diff': 0.15}
+        det_dummy = {'hog_cos': 0.45, 'chamfer_sim': 0.46, 'min_zone_chamfer': 0.40, 'ncc_sim': 0.35, 'ar_diff': 0.15}
         with patch.object(
             VisualMatcherService,
             'buscar_mejores_coincidencias_detallado',
-            return_value={rec_sec_obj.id: (37.5, det_dummy)},
+            return_value={rec_sec_obj.id: (45.5, det_dummy)},
         ):
             mapeo_sec = OCRIntegrationService.mapear_textos_con_estudios(
                 textos_detectados=['oasdjas'],
@@ -2555,6 +2571,347 @@ class OCRIntegrationTestCase(TestCase):
         self.assertIsNotNone(rec_sec)
         self.assertFalse(rec_sec['preseleccionado'])
         self.assertEqual(rec_sec['origen_deteccion'], 'TRAZO_VISUAL')
+
+    def test_expa_siglas_cortas_sin_fuzzy_y_exactas_preservadas(self):
+        """Exp A: 'heau' no debe matchear 'S-DHEA', mientras que exactos ('dhea', 'tsh', 'cpk') y variantes OCR ('vrea') sí."""
+        est_dhea = Estudios.objects.create(
+            codigo_practica='DHEA-01', nombre='S-DHEA', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_tsh = Estudios.objects.create(
+            codigo_practica='TSH-01', nombre='TSH (Tirotrofina)', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_cpk = Estudios.objects.create(
+            codigo_practica='CPK-01', nombre='CPK Creatinfosfoquinasa', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_urea = Estudios.objects.create(
+            codigo_practica='UREA-01', nombre='Urea', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+
+        self.assertEqual(
+            OCRIntegrationService.calcular_similitud_estudio('1 heau pte w n', est_dhea.nombre, est_dhea.codigo_practica, min_score=55.0),
+            0.0,
+        )
+        self.assertEqual(
+            OCRIntegrationService.calcular_similitud_estudio('heau', est_dhea.nombre, est_dhea.codigo_practica, min_score=55.0),
+            0.0,
+        )
+        self.assertEqual(
+            OCRIntegrationService.calcular_similitud_estudio('dhea', est_dhea.nombre, est_dhea.codigo_practica),
+            100.0,
+        )
+        self.assertEqual(
+            OCRIntegrationService.calcular_similitud_estudio('tsh', est_tsh.nombre, est_tsh.codigo_practica),
+            100.0,
+        )
+        self.assertEqual(
+            OCRIntegrationService.calcular_similitud_estudio('cpk', est_cpk.nombre, est_cpk.codigo_practica),
+            100.0,
+        )
+        self.assertGreaterEqual(
+            OCRIntegrationService.calcular_similitud_estudio('vrea', est_urea.nombre, est_urea.codigo_practica),
+            95.0,
+        )
+
+    def test_expa_token_secundario_filtro_administrativo_y_alias_minoritario(self):
+        """Exp A: bloquea 'cirugia' -> Anti-Citrulina, filtra sellos/Dx/fechas con bypass clínico y suprime alias minoritarios."""
+        est_citrulina = Estudios.objects.create(
+            codigo_practica='CITR-01',
+            nombre='Anticuerpos Anti Citrulina IgG',
+            tipo_muestra=TipoMuestra.SANGRE,
+            activo=True,
+        )
+        self.assertEqual(
+            OCRIntegrationService.calcular_similitud_estudio(
+                'cirugia general especialidad',
+                est_citrulina.nombre,
+                est_citrulina.codigo_practica,
+                min_score=55.0,
+            ),
+            0.0,
+        )
+
+        # Filtro administrativo, sellos, diagnósticos y fechas omiten léxico Y visual
+        VisualMatcherService.limpiar_cache()
+        crop_hemo = self._build_handwritten_webp('Hemograma', thickness=2, scale=1.0)
+        OCRIntegrationService.registrar_retroalimentacion(
+            renglones_confirmados=[
+                {'texto': '[Manuscrito a revisar]', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_hemo}
+            ]
+        )
+
+        admin_lines = [
+            'Braro ide Cirugia General ESPECIALIDAD',
+            'Sup.4.1.0 AGUEROEr APELLIDO YNOMBRE FISCALIZACION UN Auxiiar Superior 1° (Me',
+            'Dx Dolor Abd',
+            '01/09/26',
+            'M.P. 12345',
+        ]
+        mapeo_admin = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=admin_lines,
+            recortes_imagen=[crop_hemo] * len(admin_lines),
+            permitir_vision_ia=False,
+        )
+        for rg in mapeo_admin['renglones']:
+            self.assertTrue(rg['es_ruido_aprendido'], f"No filtró línea admin: {rg['texto_renglon']!r}")
+            self.assertEqual(rg['recomendados'], [])
+            self.assertEqual(rg['trazos_coincidentes'], [])
+
+        # Bypass clínico: 'Dx anemia - hemograma' NO se descarta
+        mapeo_bypass = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['Dx anemia - hemograma'],
+            permitir_vision_ia=False,
+        )
+        self.assertFalse(mapeo_bypass['renglones'][0]['es_ruido_aprendido'])
+        self.assertIn(self.estudio_hemo.id, {s['id_estudio'] for s in mapeo_bypass['sugerencias']})
+
+        # Filtro de alias minoritarios: max_veces_grupo >= 2 suprime veces==1 no REVISADO_JEFA
+        est_ruido_alias = Estudios.objects.create(
+            codigo_practica='IGE-01', nombre='IgE Total', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_jefa_alias = Estudios.objects.create(
+            codigo_practica='FER-01', nombre='Ferritina Sérica', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        EstudioAliasAprendido.objects.create(
+            texto_patron='patron limpio impreso',
+            estudio=self.estudio_hemo,
+            veces_confirmado=2,
+            confianza_score=100.0,
+            estado_revision='APROBADO_AUTOMATICO',
+        )
+        EstudioAliasAprendido.objects.create(
+            texto_patron='patron limpio impreso',
+            estudio=est_ruido_alias,
+            veces_confirmado=1,
+            confianza_score=100.0,
+            estado_revision='APROBADO_AUTOMATICO',
+        )
+        EstudioAliasAprendido.objects.create(
+            texto_patron='patron limpio impreso',
+            estudio=est_jefa_alias,
+            veces_confirmado=1,
+            confianza_score=100.0,
+            estado_revision='REVISADO_JEFA',
+        )
+        mapeo_alias = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['patron limpio impreso'],
+            permitir_vision_ia=False,
+        )
+        ids_alias_rec = {r['id_estudio'] for r in mapeo_alias['renglones'][0]['recomendados']}
+        self.assertIn(self.estudio_hemo.id, ids_alias_rec)
+        self.assertIn(est_jefa_alias.id, ids_alias_rec)
+        self.assertNotIn(est_ruido_alias.id, ids_alias_rec)
+
+        # umbral_presel respeta umbral_similitud=80.0 (no preselecciona un candidato con score ~75%)
+        est_especifico = Estudios.objects.create(
+            codigo_practica='AMIL-01', nombre='Amilasa', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        mapeo_umbral = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['amilzzza'],
+            umbral_similitud=80,
+            permitir_vision_ia=False,
+        )
+        rec_amil = next(
+            (r for r in mapeo_umbral['renglones'][0]['recomendados'] if r['id_estudio'] == est_especifico.id),
+            None,
+        )
+        if rec_amil is not None:
+            self.assertLess(rec_amil['similitud_score'], 80.0)
+            self.assertFalse(rec_amil['preseleccionado'])
+
+    def test_expa_basura_ocr_corta_saltea_lexico_pero_ejecuta_visual(self):
+        """Regla crítica R3: basura OCR corta ('7-', '-H', 'C C') omite SOLO léxico y SÍ ejecuta matching visual."""
+        VisualMatcherService.limpiar_cache()
+        est_esd = Estudios.objects.create(
+            codigo_practica='ESD-01', nombre='Eritrosedimentacion', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_pcr = Estudios.objects.create(
+            codigo_practica='PCR-99', nombre='Proteina C Reactiva', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        crop_esd = self._build_handwritten_webp('ESD', thickness=2, scale=1.0)
+        OCRIntegrationService.registrar_retroalimentacion(
+            renglones_confirmados=[
+                {'texto': '[Manuscrito a revisar]', 'estudios_ids': [est_esd.id], 'imagen_muestra': crop_esd}
+            ]
+        )
+
+        mapeo = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['7-', '-H', 'C C'],
+            recortes_imagen=[crop_esd, crop_esd, crop_esd],
+            permitir_vision_ia=False,
+        )
+        self.assertEqual(len(mapeo['renglones']), 3)
+        for rg in mapeo['renglones']:
+            self.assertFalse(rg['es_ruido_aprendido'], f"No debe descartar visualmente: {rg['texto_renglon']!r}")
+            ids_rec = {r['id_estudio'] for r in rg['recomendados']}
+            self.assertIn(est_esd.id, ids_rec)
+            self.assertNotIn(est_pcr.id, ids_rec)
+            self.assertTrue(any(r['id_estudio'] == est_esd.id and r['origen_deteccion'] == 'TRAZO_VISUAL' for r in rg['recomendados']))
+
+    def test_expa_prioridad_lipidograma_sobre_colesterol_y_trigliceridos(self):
+        """Exp A (R2 L7): 'COLESTEROL TOTAL-HDL-LDL-TRIGLICERIDOS' prioriza Lipidograma al 100% sin ruido parcial."""
+        est_lip = Estudios.objects.create(
+            codigo_practica='LIP-141', nombre='Lipidograma', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_col = Estudios.objects.create(
+            codigo_practica='COL-65', nombre='Colesterol', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+        est_tg = Estudios.objects.create(
+            codigo_practica='TG-197', nombre='Triglicéridos', tipo_muestra=TipoMuestra.SANGRE, activo=True
+        )
+
+        score_lip = OCRIntegrationService.calcular_similitud_estudio(
+            'COLESTEROL TOTAL-HDL-LDL-TRIGLICERIDOS',
+            est_lip.nombre,
+            est_lip.codigo_practica,
+        )
+        self.assertEqual(score_lip, 100.0)
+
+        mapeo_lip = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['COLESTEROL TOTAL-HDL-LDL-TRIGLICERIDOS'],
+            permitir_vision_ia=False,
+        )
+        recs_l7 = mapeo_lip['renglones'][0]['recomendados']
+        self.assertEqual([r['id_estudio'] for r in recs_l7], [est_lip.id])
+        self.assertTrue(recs_l7[0]['preseleccionado'])
+        self.assertEqual([s['id_estudio'] for s in mapeo_lip['sugerencias']], [est_lip.id])
+
+        # Colesterol aislado (sin hdl/ldl) sigue eligiendo Colesterol
+        mapeo_col = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['Colesterol'],
+            permitir_vision_ia=False,
+        )
+        self.assertEqual([s['id_estudio'] for s in mapeo_col['sugerencias']], [est_col.id])
+        self.assertNotIn(est_tg.id, {s['id_estudio'] for s in mapeo_col['sugerencias']})
+
+    @override_settings(OCR_VISUAL_SHORTLIST_CAP=5)
+    def test_expd_pen_soft_top4_knn_coocurrencia_log1p_y_poda_shortlist_coherente(self):
+        """Exp D: valida pen_soft, consenso Top-4 k-NN, co-ocurrencia log1p(veces_juntos) y poda coherente con OCR_VISUAL_SHORTLIST_CAP."""
+        VisualMatcherService.limpiar_cache()
+        estudios_extra = [
+            Estudios.objects.create(
+                codigo_practica=f'EXPD-{i:02d}',
+                nombre=f'Estudio Visual ExpD {i:02d}',
+                tipo_muestra=TipoMuestra.SANGRE,
+                activo=True,
+            )
+            for i in range(1, 9)
+        ]
+        # e1..e8
+        e1, e2, e3, e4, e5, e6, e7, e8 = estudios_extra
+
+        def _crear_recorte(label, est_list):
+            crop = self._build_handwritten_webp(label, thickness=2, scale=1.0)
+            rec = RecorteImagenEstudio.objects.create(
+                firma_visual='',
+                texto_detectado='[Manuscrito a revisar]',
+                imagen_muestra=crop,
+            )
+            RecorteEstudio.objects.bulk_create([RecorteEstudio(recorte=rec, estudio=e) for e in est_list])
+            return rec
+
+        # 1. pen_soft: recorte multi-estudio n=4 con sv=46.0 -> 46 - 3*log2(4) = 40.0 < 42.0 (filtrado!)
+        #    recorte multi-estudio n=2 con sv=50.0 -> 50 - 3*log2(2) = 47.0 >= 42.0 (conservado!)
+        rec_multi4 = _crear_recorte('Multi4', [e5, e6, e7, e8])
+        rec_multi2 = _crear_recorte('Multi2', [e3, e4])
+
+        # 2. Top-4 k-NN consensus para e1 (3 recortes consistentes ~56% + 5 débiles en 42.5%) vs e2 (1 recorte en 56.5%)
+        recs_e1_top = [_crear_recorte(f'E1Top{k}', [e1]) for k in range(3)]
+        recs_e1_weak = [_crear_recorte(f'E1Weak{k}', [e1]) for k in range(5)]
+        rec_e2_single = _crear_recorte('E2Single', [e2])
+
+        # 3. Candidatos adicionales para probar co-ocurrencia log1p y cap=5 (2 confiables + 3 visuales)
+        rec_e5_cooc = _crear_recorte('E5Cooc', [e5])
+        rec_e6_solo = _crear_recorte('E6Solo', [e6])
+        rec_e7_low = _crear_recorte('E7Low', [e7])
+        rec_e8_low = _crear_recorte('E8Low', [e8])
+        # Recorte mixto con un estudio sobreviviente (e1) y un estudio que será podado (e8)
+        rec_mixto_sobreviviente_podado = _crear_recorte('MixtoE1E8', [e1, e8])
+
+        # Co-ocurrencia fuerte entre Hemograma/Glucemia (anclas confiables) y e5 (veces_juntos=30)
+        for ancla in (self.estudio_hemo, self.estudio_glucemia):
+            CoocurrenciaEstudio.objects.create(
+                estudio_a_id=ancla.id, estudio_b_id=e5.id, veces_juntos=30, indice_afinidad=0.95
+            )
+            CoocurrenciaEstudio.objects.create(
+                estudio_a_id=e5.id, estudio_b_id=ancla.id, veces_juntos=30, indice_afinidad=0.95
+            )
+            CoocurrenciaEstudio.objects.create(
+                estudio_a_id=ancla.id, estudio_b_id=e1.id, veces_juntos=10, indice_afinidad=0.85
+            )
+
+        det_dummy = {'hog_cos': 0.55, 'chamfer_sim': 0.56, 'min_zone_chamfer': 0.50, 'ncc_sim': 0.45, 'ar_diff': 0.10}
+        mocked_scores = {
+            rec_multi4.id: (46.0, det_dummy),   # pen_soft -> 40.0 < 42.0 -> eliminado!
+            rec_multi2.id: (50.0, det_dummy),   # pen_soft -> 47.0 -> sobrevive
+            recs_e1_top[0].id: (56.0, det_dummy),
+            recs_e1_top[1].id: (55.0, det_dummy),
+            recs_e1_top[2].id: (54.0, det_dummy),
+            rec_e2_single.id: (56.5, det_dummy),
+            rec_e5_cooc.id: (52.0, det_dummy),  # impulsado por co-ocurrencia log1p (+boost) > e6_solo
+            rec_e6_solo.id: (53.5, det_dummy),  # sin co-ocurrencia -> penalizado (-2.5)
+            rec_e7_low.id: (44.0, det_dummy),
+            rec_e8_low.id: (43.0, det_dummy),
+            rec_mixto_sobreviviente_podado.id: (55.0, det_dummy),  # pen_soft -> 52.0
+        }
+        for r_w in recs_e1_weak:
+            mocked_scores[r_w.id] = (42.5, det_dummy)
+
+        crop_query = self._build_handwritten_webp('Manuscrito Query', thickness=2, scale=1.0)
+        with patch.object(
+            VisualMatcherService,
+            'buscar_mejores_coincidencias_detallado',
+            return_value=mocked_scores,
+        ):
+            mapeo = OCRIntegrationService.mapear_textos_con_estudios(
+                textos_detectados=['Hemograma', 'Glucemia', '[Manuscrito a revisar]'],
+                recortes_imagen=['', '', crop_query],
+                permitir_vision_ia=False,
+            )
+
+        # Confiables (Hemograma + Glucemia) 100% preservados
+        sug_ids = {s['id_estudio'] for s in mapeo['sugerencias']}
+        self.assertIn(self.estudio_hemo.id, sug_ids)
+        self.assertIn(self.estudio_glucemia.id, sug_ids)
+
+        # Total de estudios únicos en toda la receta acotado por OCR_VISUAL_SHORTLIST_CAP=5
+        todos_rec_ids = {
+            r['id_estudio']
+            for rg in mapeo['renglones']
+            if not rg.get('es_ruido_aprendido')
+            for r in rg.get('recomendados', [])
+        }
+        self.assertLessEqual(len(todos_rec_ids), 5)
+        self.assertTrue({self.estudio_hemo.id, self.estudio_glucemia.id}.issubset(todos_rec_ids))
+
+        rg_vis = mapeo['renglones'][2]
+        recs_vis = rg_vis['recomendados']
+        score_by_id = {r['id_estudio']: r['similitud_score'] for r in recs_vis}
+
+        # e1 (Top-4 k-NN consensus + cooc) debe superar a e2 (single crop 56.5) y no diluirse por los 5 recortes débiles
+        self.assertIn(e1.id, score_by_id)
+        if e2.id in score_by_id:
+            self.assertGreater(score_by_id[e1.id], score_by_id[e2.id])
+
+        # e5 (co-ocurrencia veces=30) debe sobrevivir y superar a e6 (sin co-ocurrencia)
+        self.assertIn(e5.id, score_by_id)
+        self.assertNotIn(e6.id, todos_rec_ids)
+        self.assertNotIn(e7.id, todos_rec_ids)
+        self.assertNotIn(e8.id, todos_rec_ids)
+
+        # Poda coherente en trazos_coincidentes: ningún trazo puede referenciar estudios podados ni rec_multi4 (< 42%)
+        trazos_vis = rg_vis['trazos_coincidentes']
+        trazo_rec_ids = {t['recorte_id'] for t in trazos_vis}
+        self.assertNotIn(rec_multi4.id, trazo_rec_ids)
+        self.assertNotIn(rec_e7_low.id, trazo_rec_ids)
+        self.assertNotIn(rec_e8_low.id, trazo_rec_ids)
+        for trazo in trazos_vis:
+            self.assertTrue(len(trazo['estudios_ids']) >= 1)
+            for eid_t in trazo['estudios_ids']:
+                self.assertIn(eid_t, todos_rec_ids)
+        # El recorte mixto (e1, e8) debe conservar solo e1 y haber limpiado e8 para evitar re-inyección en frontend
+        trazo_mixto = next((t for t in trazos_vis if t['recorte_id'] == rec_mixto_sobreviviente_podado.id), None)
+        if trazo_mixto is not None:
+            self.assertEqual(trazo_mixto['estudios_ids'], [e1.id])
 
 
 
