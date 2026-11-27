@@ -1170,7 +1170,7 @@ class OCRIntegrationService:
                 else (1 if (est_toks and est_toks[0] in seg_concepts) else 0)
             )
             extra_toks = sum(1 for w in est_toks if w not in seg_concepts)
-            origen_prio = 1 if origen_val in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA') else 0
+            origen_prio = 1 if origen_val in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA', 'TRAZO_VISUAL') else 0
             return (
                 round(float(score_val), 2),
                 exact_code,
@@ -1197,7 +1197,7 @@ class OCRIntegrationService:
             presel_final = preseleccionado or (actual['preseleccionado'] if actual else False)
 
             if actual is None or score > actual['similitud_score'] or (
-                score == actual['similitud_score'] and origen in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA')
+                score == actual['similitud_score'] and origen in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA', 'TRAZO_VISUAL')
             ):
                 candidatos_por_id[estudio.id] = {
                     'id_estudio': estudio.id,
@@ -1523,7 +1523,7 @@ class OCRIntegrationService:
                         _registrar_candidato(
                             estudio=estudios_por_id[eid],
                             score=score_estudio,
-                            origen='MEMORIA_APRENDIDA',
+                            origen='TRAZO_VISUAL',
                             veces_confirmado=max(1, cnt),
                             imagen_muestra=img_est,
                             preseleccionado=es_presel,
@@ -1668,7 +1668,7 @@ class OCRIntegrationService:
             tokens_seg = seg_cmp.split()
             tokens_seg_opts = [[t] + _variantes_ocr_token(t) for t in tokens_seg]
             tiene_vars_seg = any(len(opts) > 1 for opts in tokens_seg_opts)
-            alias_matches_seg: List[Tuple[EstudioAliasAprendido, float, float, str]] = []
+            alias_matches_seg: List[Tuple[EstudioAliasAprendido, float, float, str, str]] = []
             for alias in alias_activos:
                 estudio = alias.estudio
                 if not estudio or not estudio.activo:
@@ -1683,6 +1683,7 @@ class OCRIntegrationService:
 
                 score_alias = 0.0
                 score_alias_texto = 0.0
+                origen_alias = 'MEMORIA_APRENDIDA'
                 if not patron_norm.startswith('vhash '):
                     seg_best = seg_cmp
                     if tiene_vars_seg:
@@ -1733,21 +1734,24 @@ class OCRIntegrationService:
                                 if cand_sc > score_alias_texto:
                                     score_alias_texto = cand_sc
                     score_alias = score_alias_texto
+                    origen_alias = 'MEMORIA_APRENDIDA'
 
                 if not paso0_gano_directo and (usando_imagen_real or firma_norm):
                     score_visual = _score_visual_alias(alias)
-                    if score_visual >= umbral_alias_visual:
-                        score_alias = max(score_alias, round(score_visual, 2))
+                    score_visual_r = round(score_visual, 2)
+                    if score_visual >= umbral_alias_visual and score_visual_r > score_alias:
+                        score_alias = score_visual_r
+                        origen_alias = 'TRAZO_VISUAL'
 
                 if score_alias > 0.0:
-                    alias_matches_seg.append((alias, score_alias, score_alias_texto, pat_cmp))
+                    alias_matches_seg.append((alias, score_alias, score_alias_texto, pat_cmp, origen_alias))
 
-            for alias, score_alias, score_alias_texto, pat_cmp in alias_matches_seg:
+            for alias, score_alias, score_alias_texto, pat_cmp, origen_alias in alias_matches_seg:
                 estudio = alias.estudio
                 max_veces_grupo = max(
                     (
                         int(a_other.veces_confirmado or 0)
-                        for a_other, _, st_other, pat_other in alias_matches_seg
+                        for a_other, _, st_other, pat_other, _ in alias_matches_seg
                         if st_other >= 82.0
                         and not (seg_cmp == pat_cmp and pat_other != pat_cmp)
                         and (pat_other == pat_cmp or fuzz.ratio(pat_other, pat_cmp) >= 82)
@@ -1778,7 +1782,7 @@ class OCRIntegrationService:
                     _registrar_candidato(
                         estudio=estudio,
                         score=(min(score_alias, 74.0) if es_minoritario_ruidoso else score_alias),
-                        origen='MEMORIA_APRENDIDA',
+                        origen=origen_alias,
                         veces_confirmado=alias.veces_confirmado,
                         imagen_muestra=('' if es_minoritario_ruidoso else img_alias),
                         preseleccionado=(score_alias >= 85.0 and not es_minoritario_ruidoso),
@@ -1804,7 +1808,7 @@ class OCRIntegrationService:
                     _registrar_candidato(
                         estudio=estudio,
                         score=round(score_visual, 2),
-                        origen='MEMORIA_APRENDIDA',
+                        origen='TRAZO_VISUAL',
                         veces_confirmado=alias.veces_confirmado,
                         imagen_muestra=img_alias,
                         preseleccionado=(score_visual >= 85.0)
@@ -1842,7 +1846,7 @@ class OCRIntegrationService:
             if mejor_score_trazo < umbral_directo and top_score_estudio_paso0 < umbral_directo:
                 for eid_c, cand_c in list(candidatos_por_id.items()):
                     if eid_c not in estudios_texto_claro_ids and (
-                        (cand_c.get('origen_deteccion') == 'MEMORIA_APRENDIDA' and cand_c.get('similitud_score', 0.0) < umbral_directo)
+                        (cand_c.get('origen_deteccion') in ('MEMORIA_APRENDIDA', 'TRAZO_VISUAL') and cand_c.get('similitud_score', 0.0) < umbral_directo)
                         or (eid_c in paso0_preseleccionados_debiles and cand_c.get('similitud_score', 0.0) < 86.0)
                     ):
                         cand_c['preseleccionado'] = False
@@ -1938,7 +1942,7 @@ class OCRIntegrationService:
                 c['similitud_score'],
                 *_especificidad_candidato(c),
                 c['veces_confirmado'],
-                1 if c['origen_deteccion'] in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA') else 0
+                1 if c['origen_deteccion'] in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA', 'TRAZO_VISUAL') else 0
             ),
             reverse=True
         )
@@ -2143,7 +2147,7 @@ class OCRIntegrationService:
                     'tipo_muestra': est_obj.tipo_muestra,
                     'similitud_score': round(info_t['best_score'], 2),
                     'texto_detectado_origen': raw_texto,
-                    'origen_deteccion': 'MEMORIA_APRENDIDA',
+                    'origen_deteccion': 'TRAZO_VISUAL',
                     'preseleccionado': False,
                     'veces_confirmado': max(1, info_t['count']),
                     'imagen_muestra': info_t['best_img'],
@@ -2290,7 +2294,7 @@ class OCRIntegrationService:
                     if (
                         rec.get('similitud_score', 0.0) >= 82.0
                         or (
-                            rec.get('origen_deteccion') in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA', 'VISION_IA')
+                            rec.get('origen_deteccion') in ('COMBO_RUTINA', 'MEMORIA_APRENDIDA', 'TRAZO_VISUAL', 'VISION_IA')
                             and (rec.get('preseleccionado') or rec.get('similitud_score', 0.0) >= 76.0)
                         )
                     ):
@@ -2334,7 +2338,7 @@ class OCRIntegrationService:
                         55.0 <= rec.get('similitud_score', 0.0) < 85.0
                         and rec['id_estudio'] in ids_con_alta_afinidad
                         and not (
-                            rec.get('origen_deteccion') == 'MEMORIA_APRENDIDA'
+                            rec.get('origen_deteccion') in ('MEMORIA_APRENDIDA', 'TRAZO_VISUAL')
                             and not rec.get('preseleccionado')
                         )
                     ):
@@ -3513,7 +3517,7 @@ class OCRIntegrationService:
                 if not rec.get('preseleccionado') and (
                     rec.get('similitud_score', 0.0) < umbral_similitud
                     or (
-                        rec.get('origen_deteccion') == 'MEMORIA_APRENDIDA'
+                        rec.get('origen_deteccion') in ('MEMORIA_APRENDIDA', 'TRAZO_VISUAL')
                         and rec.get('similitud_score', 0.0) < 78.0
                     )
                 ):

@@ -350,7 +350,7 @@ class OCRIntegrationTestCase(TestCase):
         renglon = mapeo['renglones'][0]
         self.assertFalse(renglon['es_ruido_aprendido'])
         self.assertTrue(any(
-            r['id_estudio'] == self.estudio_hemo.id and r['origen_deteccion'] == 'MEMORIA_APRENDIDA'
+            r['id_estudio'] == self.estudio_hemo.id and r['origen_deteccion'] == 'TRAZO_VISUAL'
             for r in renglon['recomendados']
         ))
 
@@ -624,11 +624,11 @@ class OCRIntegrationTestCase(TestCase):
         mock_post.assert_not_called()
 
         self.assertTrue(any(
-            r['id_estudio'] == est_iono.id and r['origen_deteccion'] == 'MEMORIA_APRENDIDA' and r['preseleccionado']
+            r['id_estudio'] == est_iono.id and r['origen_deteccion'] == 'TRAZO_VISUAL' and r['preseleccionado']
             for r in mapeo_local['renglones'][0]['recomendados']
         ))
         self.assertTrue(any(
-            r['id_estudio'] == est_prot.id and r['origen_deteccion'] == 'MEMORIA_APRENDIDA' and r['preseleccionado']
+            r['id_estudio'] == est_prot.id and r['origen_deteccion'] == 'TRAZO_VISUAL' and r['preseleccionado']
             for r in mapeo_local['renglones'][1]['recomendados']
         ))
 
@@ -703,7 +703,7 @@ class OCRIntegrationTestCase(TestCase):
         ids_presel = {r['id_estudio'] for r in recs if r['preseleccionado']}
         self.assertEqual(ids_presel, {self.estudio_hemo.id, self.estudio_glucemia.id, self.estudio_orina.id})
         for r in recs:
-            self.assertEqual(r['origen_deteccion'], 'MEMORIA_APRENDIDA')
+            self.assertEqual(r['origen_deteccion'], 'TRAZO_VISUAL')
 
     @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.5-flash')
     @patch('requests.post')
@@ -883,7 +883,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual([r for r in recs_fp if r['preseleccionado']], [])
         for r in recs_fp:
             self.assertLess(r['similitud_score'], 78.0)
-            self.assertEqual(r['origen_deteccion'], 'MEMORIA_APRENDIDA')
+            self.assertEqual(r['origen_deteccion'], 'TRAZO_VISUAL')
 
         # El trazo descartado real debe filtrarse como ruido sin bloquear estudios válidos
         crop_firma_var = self._build_handwritten_webp('Dr Perez MP', thickness=3, scale=0.98, tilt=0.04)
@@ -2283,7 +2283,7 @@ class OCRIntegrationTestCase(TestCase):
             for r in r_all['recomendados']:
                 if r['id_estudio'] in {self.estudio_hemo.id, self.estudio_glucemia.id, self.estudio_orina.id}:
                     self.assertFalse(r['preseleccionado'])
-                    self.assertEqual(r['origen_deteccion'], 'MEMORIA_APRENDIDA')
+                    self.assertEqual(r['origen_deteccion'], 'TRAZO_VISUAL')
 
             # 2. Con texto claro ('Hemograma') devuelve TODOS los trazos secundarios > 35% de Hemograma (h1 y h2)
             resp_hemo = client.post(
@@ -2475,6 +2475,87 @@ class OCRIntegrationTestCase(TestCase):
                 },
             },
         )
+
+    def test_diferenciacion_origen_trazo_visual_vs_memoria_aprendida(self):
+        """Valida que el alias puro emita MEMORIA_APRENDIDA y los recortes visuales (directo y secundario) emitan TRAZO_VISUAL."""
+        VisualMatcherService.limpiar_cache()
+
+        # 1. Alias de texto puro en EstudioAliasAprendido -> MEMORIA_APRENDIDA
+        EstudioAliasAprendido.objects.create(
+            texto_patron='alias puro diferenciacion',
+            estudio=self.estudio_hemo,
+            veces_confirmado=3,
+            confianza_score=100.0,
+            estado_revision='APROBADO_AUTOMATICO',
+        )
+        mapeo_texto = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['Alias puro diferenciacion'],
+            permitir_vision_ia=False,
+        )
+        rec_texto = next(
+            (r for r in mapeo_texto['renglones'][0]['recomendados'] if r['id_estudio'] == self.estudio_hemo.id),
+            None,
+        )
+        self.assertIsNotNone(rec_texto)
+        self.assertEqual(rec_texto['origen_deteccion'], 'MEMORIA_APRENDIDA')
+
+        # 2. Match visual directo/fuerte con RecorteImagenEstudio -> TRAZO_VISUAL
+        crop_strong = self._build_handwritten_webp('Glucemia Trazo Directo', thickness=2, scale=1.0)
+        fb_strong = OCRIntegrationService.registrar_retroalimentacion(
+            renglones_confirmados=[
+                {'texto': '[Manuscrito a revisar]', 'estudios_ids': [self.estudio_glucemia.id], 'imagen_muestra': crop_strong}
+            ]
+        )
+        self.assertTrue(fb_strong['success'])
+
+        mapeo_strong = OCRIntegrationService.mapear_textos_con_estudios(
+            textos_detectados=['[Manuscrito a revisar]'],
+            recortes_imagen=[crop_strong],
+            permitir_vision_ia=False,
+        )
+        renglon_strong = mapeo_strong['renglones'][0]
+        self.assertTrue(len(renglon_strong['trazos_coincidentes']) >= 1)
+        rec_strong = next(
+            (r for r in renglon_strong['recomendados'] if r['id_estudio'] == self.estudio_glucemia.id),
+            None,
+        )
+        self.assertIsNotNone(rec_strong)
+        self.assertTrue(rec_strong['preseleccionado'])
+        self.assertEqual(rec_strong['origen_deteccion'], 'TRAZO_VISUAL')
+
+        # 3. Match visual secundario vía trazos_coincidentes -> TRAZO_VISUAL
+        crop_sec = self._build_handwritten_webp('Orina Trazo Secundario', thickness=2, scale=1.0)
+        crop_query = self._build_handwritten_webp('Garabato Secundario', thickness=2, scale=1.0)
+        fb_sec = OCRIntegrationService.registrar_retroalimentacion(
+            renglones_confirmados=[
+                {'texto': '[Manuscrito a revisar]', 'estudios_ids': [self.estudio_orina.id], 'imagen_muestra': crop_sec}
+            ]
+        )
+        self.assertTrue(fb_sec['success'])
+        rec_sec_obj = RecorteImagenEstudio.objects.get(imagen_muestra=crop_sec)
+
+        det_dummy = {'hog_cos': 0.35, 'chamfer_sim': 0.38, 'min_zone_chamfer': 0.30, 'ncc_sim': 0.25, 'ar_diff': 0.15}
+        with patch.object(
+            VisualMatcherService,
+            'buscar_mejores_coincidencias_detallado',
+            return_value={rec_sec_obj.id: (37.5, det_dummy)},
+        ):
+            mapeo_sec = OCRIntegrationService.mapear_textos_con_estudios(
+                textos_detectados=['oasdjas'],
+                firmas_visuales=[''],
+                recortes_imagen=[crop_query],
+                permitir_vision_ia=False,
+            )
+        renglon_sec = mapeo_sec['renglones'][0]
+        self.assertEqual([t['recorte_id'] for t in renglon_sec['trazos_coincidentes']], [rec_sec_obj.id])
+        rec_sec = next(
+            (r for r in renglon_sec['recomendados'] if r['id_estudio'] == self.estudio_orina.id),
+            None,
+        )
+        self.assertIsNotNone(rec_sec)
+        self.assertFalse(rec_sec['preseleccionado'])
+        self.assertEqual(rec_sec['origen_deteccion'], 'TRAZO_VISUAL')
+
 
 
 
