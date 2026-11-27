@@ -1,6 +1,7 @@
 """
 Controlador de Endpoints para Integración OCR, Memoria Adaptativa y Retroalimentación de Patrones.
 """
+from django.db import transaction
 from django.urls import path
 from rest_framework.views import APIView
 from rest_framework.request import Request
@@ -8,6 +9,8 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.permissions import IsAuthenticated
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
 from drf_spectacular.utils import extend_schema
 
 from app.schemas.ocr import (
@@ -17,9 +20,9 @@ from app.schemas.ocr import (
     InterpretarRecortesRequestSerializer
 )
 from app.services.ocr_service import OCRIntegrationService
-from app.models.studies import PerfilEstudioPatron, Estudios
+from app.models.studies import PerfilEstudioPatron, Estudios, CalibracionComparadorVisual
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
-from app.core.permissions import IsAdmisionOrJefa
+from app.core.permissions import IsAdmisionOrJefa, IsJefaRole
 from app.services.audit_service import AuditService
 
 
@@ -153,6 +156,17 @@ class RetroalimentarOCRView(APIView):
             return Response(
                 {"error": "DATOS_INVALIDOS", "detail": serializer.errors},
                 status=status.HTTP_400_BAD_REQUEST
+            )
+
+        cfg = _obtener_configuracion_ocr()
+        if not cfg.entrenamiento_habilitado:
+            return Response(
+                {
+                    "success": True,
+                    "entrenamiento_omitido": True,
+                    "mensaje": "Modo entrenamiento deshabilitado por Jefatura; no se registraron cambios en el modelo OCR.",
+                },
+                status=status.HTTP_200_OK,
             )
 
         data = serializer.validated_data
@@ -303,6 +317,95 @@ class PatronesPerfilesView(APIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
+def _obtener_configuracion_ocr() -> CalibracionComparadorVisual:
+    """Obtiene o inicializa el singleton de configuración y calibración OCR."""
+    singleton = CalibracionComparadorVisual.objects.order_by('id').first()
+    if singleton is None:
+        singleton, _ = CalibracionComparadorVisual.objects.get_or_create(id=1)
+    return singleton
+
+
+def _serializar_configuracion_ocr(cfg: CalibracionComparadorVisual) -> dict:
+    return {
+        "entrenamiento_habilitado": bool(cfg.entrenamiento_habilitado),
+        "total_votos_positivos": int(cfg.total_votos_positivos or 0),
+        "total_votos_negativos": int(cfg.total_votos_negativos or 0),
+        "fecha_actualizacion": cfg.fecha_actualizacion.isoformat() if cfg.fecha_actualizacion else None,
+    }
+
+
+class ConfiguracionOcrView(APIView):
+    """
+    Consulta y controla si el modo Entrenamiento / Por Recortes OCR está habilitado para Admisión.
+    - GET: Admisión, Box, Jefa o Admin.
+    - PATCH/PUT: exclusivo Jefa o Admin.
+    """
+    parser_classes = [JSONParser]
+
+    def get_permissions(self):
+        if self.request.method in ('GET', 'HEAD', 'OPTIONS'):
+            return [IsAuthenticated(), IsAdmisionOrJefa()]
+        return [IsAuthenticated(), IsJefaRole()]
+
+    def get(self, request: Request) -> Response:
+        cfg = _obtener_configuracion_ocr()
+        return Response(_serializar_configuracion_ocr(cfg), status=status.HTTP_200_OK)
+
+    def patch(self, request: Request) -> Response:
+        if 'entrenamiento_habilitado' not in request.data or not isinstance(request.data.get('entrenamiento_habilitado'), bool):
+            return Response(
+                {
+                    "error": "DATOS_INVALIDOS",
+                    "detail": "El campo booleano 'entrenamiento_habilitado' es obligatorio."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        habilitado = bool(request.data.get('entrenamiento_habilitado'))
+        cfg = _obtener_configuracion_ocr()
+        cfg.entrenamiento_habilitado = habilitado
+        cfg.save(update_fields=['entrenamiento_habilitado', 'fecha_actualizacion'])
+
+        estado_txt = 'habilitado' if habilitado else 'bloqueado'
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.OCR_CORREGIDO,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f'Modo entrenamiento OCR {estado_txt} por Jefatura',
+            entidad_tipo='CalibracionComparadorVisual',
+            entidad_id=cfg.pk,
+            metadata={
+                'modo': 'configuracion_ocr',
+                'entrenamiento_habilitado': habilitado,
+            },
+            request=request
+        )
+
+        def _emitir_ocr_config_updated():
+            try:
+                channel_layer = get_channel_layer()
+                if channel_layer:
+                    async_to_sync(channel_layer.group_send)(
+                        'sgtp_monitor_operativo',
+                        {
+                            'type': 'broadcast_event',
+                            'payload': {
+                                'event': 'OCR_CONFIG_UPDATED',
+                                'entrenamiento_habilitado': habilitado,
+                            }
+                        }
+                    )
+            except Exception:
+                pass
+
+        transaction.on_commit(_emitir_ocr_config_updated)
+
+        return Response(_serializar_configuracion_ocr(cfg), status=status.HTTP_200_OK)
+
+    def put(self, request: Request) -> Response:
+        return self.patch(request)
+
+
 app_name = 'ocr_endpoints'
 
 urlpatterns = [
@@ -310,6 +413,7 @@ urlpatterns = [
     path('interpretar-recortes/', InterpretarRecortesIAView.as_view(), name='ocr-interpretar-recortes'),
     path('retroalimentar/', RetroalimentarOCRView.as_view(), name='ocr-retroalimentar'),
     path('patrones/', PatronesPerfilesView.as_view(), name='ocr-patrones'),
+    path('configuracion/', ConfiguracionOcrView.as_view(), name='ocr-configuracion'),
 ]
 
 __all__ = [
@@ -317,5 +421,6 @@ __all__ = [
     'InterpretarRecortesIAView',
     'RetroalimentarOCRView',
     'PatronesPerfilesView',
+    'ConfiguracionOcrView',
     'urlpatterns',
 ]

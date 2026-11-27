@@ -371,6 +371,10 @@ class CalibracionComparadorVisual(models.Model):
     peso_ncc = models.FloatField(default=0.20)
     total_votos_positivos = models.PositiveIntegerField(default=0)
     total_votos_negativos = models.PositiveIntegerField(default=0)
+    entrenamiento_habilitado = models.BooleanField(
+        default=False,
+        verbose_name="Modo Entrenamiento OCR Habilitado",
+    )
     fecha_actualizacion = models.DateTimeField(auto_now=True)
 
     class Meta:

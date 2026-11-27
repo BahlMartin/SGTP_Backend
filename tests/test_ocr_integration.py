@@ -7,7 +7,7 @@ import json
 import cv2
 import numpy as np
 import requests
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework import status
@@ -55,6 +55,10 @@ class OCRIntegrationTestCase(TestCase):
             nombre='Prueba Desactivada',
             tipo_muestra=TipoMuestra.SANGRE,
             activo=False
+        )
+        CalibracionComparadorVisual.objects.update_or_create(
+            id=1,
+            defaults={'entrenamiento_habilitado': True},
         )
 
     @patch('requests.post')
@@ -2343,6 +2347,134 @@ class OCRIntegrationTestCase(TestCase):
             self.assertEqual(renglon['trazos_coincidentes'][0]['imagen_muestra'], '')
             self.assertEqual(renglon['imagenes_muestra_conocidas'], [])
         self.assertLess(len(resp_dedup.content), len(resp_full.content))
+
+    def test_configuracion_ocr_bloqueo_entrenamiento_jefa_y_admision(self):
+        """Valida que el modo Entrenamiento arranque bloqueado, solo Jefa pueda habilitarlo y /retroalimentar/ lo respete."""
+        CalibracionComparadorVisual.objects.all().delete()
+        client_admision = self._crear_cliente_ocr(email='adm_cfg@hospital.local', dni=99110095)
+
+        # 1. Por defecto en BD fresca viene bloqueado (False)
+        resp_get = client_admision.get('/app/ocr/configuracion/')
+        self.assertEqual(resp_get.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp_get.json()['entrenamiento_habilitado'])
+
+        # 2. Admisión no puede modificar la configuración (403 Forbidden)
+        resp_patch_adm = client_admision.patch(
+            '/app/ocr/configuracion/',
+            {'entrenamiento_habilitado': True},
+            format='json',
+        )
+        self.assertEqual(resp_patch_adm.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Mientras esté bloqueado, /retroalimentar/ omite la ingesta sin persistir recortes ni alias
+        crop_lock = self._build_handwritten_webp('Hemograma Lock', thickness=2, scale=1.0)
+        resp_retro_locked = client_admision.post(
+            '/app/ocr/retroalimentar/',
+            {
+                'renglones_confirmados': [
+                    {'texto': 'hemolocktest', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_lock},
+                ]
+            },
+            format='json',
+        )
+        self.assertEqual(resp_retro_locked.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp_retro_locked.json().get('entrenamiento_omitido'))
+        self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_muestra=crop_lock).count(), 0)
+        self.assertEqual(EstudioAliasAprendido.objects.filter(texto_patron='hemolocktest').count(), 0)
+
+        # 4. Jefa habilita el modo entrenamiento y queda auditado; payload no booleano retorna 400 DATOS_INVALIDOS
+        jefa = Personal.objects.create_user(
+            email='jefa_cfg@hospital.local',
+            password='Password123!',
+            nombre='Laura',
+            apellidos='Gomez',
+            dni=99110096,
+            rol=RolPersonal.JEFA,
+        )
+        client_jefa = APIClient()
+        client_jefa.force_authenticate(user=jefa)
+
+        resp_invalid_str = client_jefa.patch(
+            '/app/ocr/configuracion/',
+            {'entrenamiento_habilitado': 'true'},
+            format='json',
+        )
+        self.assertEqual(resp_invalid_str.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_invalid_str.json().get('error'), 'DATOS_INVALIDOS')
+
+        resp_invalid_missing = client_jefa.patch(
+            '/app/ocr/configuracion/',
+            {},
+            format='json',
+        )
+        self.assertEqual(resp_invalid_missing.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_invalid_missing.json().get('error'), 'DATOS_INVALIDOS')
+
+        mock_layer_enable = MagicMock()
+        mock_layer_enable.group_send = AsyncMock()
+        with patch('app.api.endpoints.ocr.get_channel_layer', return_value=mock_layer_enable):
+            with self.captureOnCommitCallbacks(execute=True):
+                resp_patch_jefa = client_jefa.patch(
+                    '/app/ocr/configuracion/',
+                    {'entrenamiento_habilitado': True},
+                    format='json',
+                )
+                mock_layer_enable.group_send.assert_not_awaited()
+        self.assertEqual(resp_patch_jefa.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp_patch_jefa.json()['entrenamiento_habilitado'])
+        mock_layer_enable.group_send.assert_awaited_once_with(
+            'sgtp_monitor_operativo',
+            {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'OCR_CONFIG_UPDATED',
+                    'entrenamiento_habilitado': True,
+                },
+            },
+        )
+
+        audit = EventoAuditoria.objects.filter(accion=AccionAuditoria.OCR_CORREGIDO).order_by('-id').first()
+        self.assertIsNotNone(audit)
+        self.assertTrue(audit.metadata.get('entrenamiento_habilitado'))
+
+        # 5. Ahora /retroalimentar/ sí persiste recortes y alias normalmente
+        resp_retro_ok = client_admision.post(
+            '/app/ocr/retroalimentar/',
+            {
+                'renglones_confirmados': [
+                    {'texto': 'hemolocktest', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_lock},
+                ]
+            },
+            format='json',
+        )
+        self.assertEqual(resp_retro_ok.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp_retro_ok.json().get('entrenamiento_omitido', False))
+        self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_muestra=crop_lock).count(), 1)
+        self.assertEqual(EstudioAliasAprendido.objects.filter(texto_patron='hemolocktest').count(), 1)
+
+        # 6. Jefa vuelve a bloquearlo vía PUT y también emite evento on_commit
+        mock_layer_disable = MagicMock()
+        mock_layer_disable.group_send = AsyncMock()
+        with patch('app.api.endpoints.ocr.get_channel_layer', return_value=mock_layer_disable):
+            with self.captureOnCommitCallbacks(execute=True):
+                resp_lock_again = client_jefa.put(
+                    '/app/ocr/configuracion/',
+                    {'entrenamiento_habilitado': False},
+                    format='json',
+                )
+                mock_layer_disable.group_send.assert_not_awaited()
+        self.assertEqual(resp_lock_again.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp_lock_again.json()['entrenamiento_habilitado'])
+        mock_layer_disable.group_send.assert_awaited_once_with(
+            'sgtp_monitor_operativo',
+            {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'OCR_CONFIG_UPDATED',
+                    'entrenamiento_habilitado': False,
+                },
+            },
+        )
 
 
 
