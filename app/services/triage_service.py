@@ -222,7 +222,9 @@ class TriageService:
         Finaliza la atención en curso de un Box:
         1. Cierra la asignación activa con timestamp UTC, motivo y observaciones opcionales.
         2. Pasa el Ticket a 'Finalizado' (o 'Cancelado').
-        3. Pone el Box en estado 'Disponible'.
+        3. Si finaliza ('Finalizado') y hubo cambios netos de estudios en esta atención,
+           crea una única NotificacionAdmision consolidada.
+        4. Pone el Box en estado 'Disponible'.
         """
         try:
             box = Box.objects.select_for_update().get(pk=box_id)
@@ -240,6 +242,9 @@ class TriageService:
         ahora = timezone.now()
 
         if asignacion:
+            asignacion._notificacion_admision = None
+            asignacion._cambios_estudios = []
+
             asignacion.fecha_hora_final = ahora
             asignacion.motivo_cierre = motivo_cierre
             asignacion.observaciones_cierre = (observaciones_cierre or '').strip()
@@ -257,6 +262,40 @@ class TriageService:
                     ticket.fecha_estimada_entrega = fecha_entrega
                     ticket.box_actual = None
                     ticket.save(update_fields=['estado', 'box_actual', 'fecha_estimada_entrega'])
+
+                    cambios_consolidados = []
+                    estudios_modificados = (
+                        TicketEstudios.objects.filter(ticket=ticket, asignacion_box=asignacion)
+                        .select_related('estudio')
+                        .order_by('id')
+                    )
+                    for te in estudios_modificados:
+                        if te.estado == EstadoEstudio.CANCELADO:
+                            if te.origen == OrigenEstudio.ADMISION:
+                                cambios_consolidados.append({
+                                    'accion': 'cancelado',
+                                    'estudio_id': te.estudio_id,
+                                    'estudio_nombre': te.estudio.nombre,
+                                    'motivo': te.motivo_modificacion or 'Cancelado en box',
+                                })
+                        elif te.origen == OrigenEstudio.BOX:
+                            cambios_consolidados.append({
+                                'accion': 'agregado',
+                                'estudio_id': te.estudio_id,
+                                'estudio_nombre': te.estudio.nombre,
+                                'motivo': te.motivo_modificacion or 'Agregado en box',
+                            })
+
+                    if cambios_consolidados:
+                        notif = NotificacionAdmision.objects.create(
+                            ticket=ticket,
+                            tipo='ESTUDIOS_MODIFICADOS',
+                            box_numero=box.numero,
+                            actor=personal,
+                            cambios=cambios_consolidados,
+                        )
+                        asignacion._notificacion_admision = notif
+                        asignacion._cambios_estudios = cambios_consolidados
 
         box.estado = EstadoBox.DISPONIBLE
         box.save(update_fields=['estado'])
@@ -280,7 +319,7 @@ class TriageService:
         Modifica los estudios asignados a un ticket durante la atención en Box:
         - Cancela estudios cargados por error registrando motivo, técnico y sesión en AsignacionesBox.
         - Agrega o reactiva estudios solicitados en la orden física con origen='box' y resetea tracking de etiqueta.
-        - Crea NotificacionAdmision persistida si hubo cambios efectivos.
+        - La notificación consolidada a Admisión se emite recién al finalizar la consulta.
         - Garantiza que el ticket conserve al menos un estudio activo.
         - Requiere que el Box esté 'En atencion' y el usuario sea el técnico a cargo o Jefa/Admin.
         """
@@ -442,22 +481,13 @@ class TriageService:
             )
 
         notif = None
-        if cambios:
-            notif = NotificacionAdmision.objects.create(
-                ticket=ticket,
-                tipo='ESTUDIOS_MODIFICADOS',
-                box_numero=box.numero,
-                actor=personal,
-                cambios=cambios,
-            )
-
-        ticket._ultima_notificacion = notif
+        ticket._ultima_notificacion = None
         ticket._ultimos_cambios = cambios
 
         if include_notification:
             return {
                 'ticket': ticket,
-                'notificacion': notif,
+                'notificacion': None,
                 'cambios': cambios,
             }
 

@@ -59,6 +59,12 @@ class PatientSearchAndAffiliateTestCase(TestCase):
         )
 
     def test_normalizar_num_afiliado_compuesto(self):
+        self.assertEqual(PatientService.normalizar_num_afiliado('148992322'), '148992322-00')
+        self.assertEqual(PatientService.normalizar_num_afiliado('18434291'), '18434291-00')
+        self.assertEqual(PatientService.normalizar_num_afiliado('123'), '123-00')
+        self.assertEqual(PatientService.normalizar_num_afiliado('4522710300'), '45227103-00')
+        self.assertEqual(PatientService.normalizar_num_afiliado('32156421000'), '321564210-00')
+        self.assertEqual(PatientService.normalizar_num_afiliado('34567-'), '34567-00')
         self.assertEqual(PatientService.normalizar_num_afiliado('34567-1'), '34567-01')
         self.assertEqual(PatientService.normalizar_num_afiliado(' 34567 - 0 '), '34567-00')
         self.assertEqual(PatientService.normalizar_num_afiliado('34567-00'), '34567-00')

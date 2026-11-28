@@ -25,8 +25,12 @@ class PatientService:
         field_error_key: str = 'num_obra_social',
     ) -> str:
         """
-        Limpia y normaliza el número de afiliado preservando el formato compuesto `base-XX`.
-        Si viene `<base>-<1digito>` (ej. `34567-1`), normaliza el sufijo a 2 dígitos (`34567-01`).
+        Limpia y normaliza el número de afiliado al formato compuesto `base-XX`.
+        - Si contiene `-`: normaliza sufijo de 1 dígito a 2 dígitos (`34567-1` -> `34567-01`)
+          y guiones finales sin sufijo a `-00` (`34567-` -> `34567-00`).
+        - Si no contiene `-`: si tiene 9 o más dígitos y termina en `00`, inserta el guion
+          antes de los últimos dos ceros (`4522710300` -> `45227103-00`); en caso contrario
+          agrega `-00` (`148992322` -> `148992322-00`, `18434291` -> `18434291-00`).
         """
         if valor is None:
             limpio = ""
@@ -34,9 +38,18 @@ class PatientService:
             limpio = re.sub(r'\s*-\s*', '-', str(valor).strip())
 
         if limpio:
-            match_sufijo_corto = re.match(r'^(.+)-(\d)$', limpio)
-            if match_sufijo_corto:
-                limpio = f"{match_sufijo_corto.group(1)}-0{match_sufijo_corto.group(2)}"
+            if '-' in limpio:
+                match_sufijo_corto = re.match(r'^(.+)-(\d)$', limpio)
+                if match_sufijo_corto:
+                    limpio = f"{match_sufijo_corto.group(1)}-0{match_sufijo_corto.group(2)}"
+                elif limpio.endswith('-'):
+                    base = limpio.rstrip('-').strip()
+                    limpio = f"{base}-00" if base else ""
+            else:
+                if re.fullmatch(r'\d{9,}', limpio) and limpio.endswith('00'):
+                    limpio = f"{limpio[:-2]}-00"
+                else:
+                    limpio = f"{limpio}-00"
 
         if required and not limpio:
             raise ValidationError({

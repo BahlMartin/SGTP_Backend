@@ -312,7 +312,6 @@ class BoxViewSet(viewsets.ModelViewSet):
             return Response({"detail": detail_msg}, status=status.HTTP_400_BAD_REQUEST)
 
         ticket = resultado['ticket']
-        notif = resultado.get('notificacion')
         cambios = resultado.get('cambios', [])
 
         ticket = (
@@ -325,41 +324,20 @@ class BoxViewSet(viewsets.ModelViewSet):
             .get(pk=ticket.pk)
         )
 
-        notif_data = NotificacionAdmisionSerializer(notif).data if notif else None
-
-        if notif:
+        if cambios:
             channel_layer = get_channel_layer()
             if channel_layer:
-                paciente = getattr(ticket, 'paciente', None)
-                actor_nombre = (
-                    f"{request.user.apellidos}, {request.user.nombre}".strip(', ')
-                    if getattr(request.user, 'apellidos', None) or getattr(request.user, 'nombre', None)
-                    else getattr(request.user, 'email', '')
-                )
-                ws_data = {
-                    'ticket_id': str(ticket.id_ticket),
-                    'num_totem': ticket.num_totem,
-                    'paciente_dni': str(paciente.dni) if paciente and paciente.dni is not None else '',
-                    'paciente_nombre': str(paciente.nombre or '') if paciente else '',
-                    'paciente_apellido': str(paciente.apellidos or '') if paciente else '',
-                    'box_numero': box.numero,
-                    'actor': actor_nombre,
-                    'timestamp': notif.created_at.isoformat() if notif.created_at else timezone.now().isoformat(),
-                    'cambios': cambios,
-                    'notificacion': notif_data,
-                }
-                ws_payload = {
+                studies_updated_payload = {
                     'type': 'broadcast_event',
                     'payload': {
-                        'event': 'ESTUDIOS_MODIFICADOS',
-                        'action': 'ESTUDIOS_MODIFICADOS',
-                        'data': ws_data,
-                        **ws_data,
-                    }
+                        'event': 'TICKET_STUDIES_UPDATED',
+                        'action': 'TICKET_STUDIES_UPDATED',
+                        'ticket_id': str(ticket.id_ticket),
+                        'box_numero': box.numero,
+                    },
                 }
-                async_to_sync(channel_layer.group_send)('sgtp_tickets_live', ws_payload)
-                async_to_sync(channel_layer.group_send)('sgtp_lab_live', ws_payload)
-                async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', ws_payload)
+                async_to_sync(channel_layer.group_send)('sgtp_tickets_live', studies_updated_payload)
+                async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', studies_updated_payload)
 
         AuditService.registrar_evento(
             accion=AccionAuditoria.ESTUDIOS_MODIFICADOS,
@@ -381,7 +359,7 @@ class BoxViewSet(viewsets.ModelViewSet):
             {
                 "mensaje": f"Estudios del ticket actualizados correctamente en Box {box.numero}.",
                 "ticket": TicketDetailSerializer(ticket).data,
-                "notificacion": notif_data,
+                "notificacion": None,
             },
             status=status.HTTP_200_OK
         )
@@ -464,6 +442,9 @@ class BoxViewSet(viewsets.ModelViewSet):
         )
 
         ticket_data = TicketHistorialDetailSerializer(ticket_instancia).data if ticket_instancia else None
+        notif = getattr(asignacion, '_notificacion_admision', None)
+        cambios = getattr(asignacion, '_cambios_estudios', [])
+        notif_data = NotificacionAdmisionSerializer(notif).data if notif else None
 
         if ticket_instancia:
             channel_layer = get_channel_layer()
@@ -485,12 +466,45 @@ class BoxViewSet(viewsets.ModelViewSet):
                 async_to_sync(channel_layer.group_send)('sgtp_tickets_live', cerrar_payload)
                 async_to_sync(channel_layer.group_send)('sgtp_queue_live', cerrar_payload)
 
+                if notif:
+                    paciente = getattr(ticket_instancia, 'paciente', None)
+                    actor_nombre = (
+                        f"{request.user.apellidos}, {request.user.nombre}".strip(', ')
+                        if getattr(request.user, 'apellidos', None) or getattr(request.user, 'nombre', None)
+                        else getattr(request.user, 'email', '')
+                    )
+                    ws_data = {
+                        'ticket_id': str(ticket_instancia.id_ticket),
+                        'num_totem': ticket_instancia.num_totem,
+                        'paciente_dni': str(paciente.dni) if paciente and paciente.dni is not None else '',
+                        'paciente_nombre': str(paciente.nombre or '') if paciente else '',
+                        'paciente_apellido': str(paciente.apellidos or '') if paciente else '',
+                        'box_numero': box.numero,
+                        'actor': actor_nombre,
+                        'timestamp': notif.created_at.isoformat() if notif.created_at else timezone.now().isoformat(),
+                        'cambios': cambios,
+                        'notificacion': notif_data,
+                    }
+                    ws_payload = {
+                        'type': 'broadcast_event',
+                        'payload': {
+                            'event': 'ESTUDIOS_MODIFICADOS',
+                            'action': 'ESTUDIOS_MODIFICADOS',
+                            'data': ws_data,
+                            **ws_data,
+                        }
+                    }
+                    async_to_sync(channel_layer.group_send)('sgtp_tickets_live', ws_payload)
+                    async_to_sync(channel_layer.group_send)('sgtp_lab_live', ws_payload)
+                    async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', ws_payload)
+
         return Response(
             {
                 "mensaje": mensaje_respuesta,
                 "box": BoxSerializer(box).data,
                 "asignacion": AsignacionesBoxSerializer(asignacion).data,
-                "ticket": ticket_data
+                "ticket": ticket_data,
+                "notificacion": notif_data,
             },
             status=status.HTTP_200_OK
         )
