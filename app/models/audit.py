@@ -37,9 +37,11 @@ class AccionAuditoria(models.TextChoices):
     TICKET_EDITADO = 'TICKET_EDITADO', 'Modificación de ticket'
     RECETA_ESCANEADA = 'RECETA_ESCANEADA', 'Escaneo de receta (OCR)'
     OCR_CORREGIDO = 'OCR_CORREGIDO', 'Corrección de OCR'
+    TURNO_RELLAMADO = 'TURNO_RELLAMADO', 'Rellamado de turno en recepción'
     # Box
     BOX_TOMADO = 'BOX_TOMADO', 'Toma de box'
     PACIENTE_LLAMADO = 'PACIENTE_LLAMADO', 'Llamado a box'
+    PACIENTE_RELLAMADO = 'PACIENTE_RELLAMADO', 'Rellamado de paciente en box'
     ESTUDIOS_MODIFICADOS = 'ESTUDIOS_MODIFICADOS', 'Modificación de estudios'
     ATENCION_FINALIZADA = 'ATENCION_FINALIZADA', 'Finalización de atención'
     ATENCION_CANCELADA = 'ATENCION_CANCELADA', 'Cancelación de atención'
@@ -54,6 +56,10 @@ class AccionAuditoria(models.TextChoices):
     HABILITACION_HORARIA_REVOCADA = 'HABILITACION_HORARIA_REVOCADA', 'Habilitación horaria revocada'
     HORAS_EXTRAS_PLANIFICADAS = 'HORAS_EXTRAS_PLANIFICADAS', 'Planificación de horas extras'
     SLA_MODIFICADO = 'SLA_MODIFICADO', 'Modificación de SLA'
+    MONITOR_BOX_ACCESO_FALLIDO = 'MONITOR_BOX_ACCESO_FALLIDO', 'Acceso fallido a monitor de box'
+    MONITOR_BOX_BLOQUEADO = 'MONITOR_BOX_BLOQUEADO', 'Monitor de box bloqueado'
+    MONITOR_BOX_DESBLOQUEADO = 'MONITOR_BOX_DESBLOQUEADO', 'Monitor de box desbloqueado'
+    MONITOR_CONFIG_ACTUALIZADA = 'MONITOR_CONFIG_ACTUALIZADA', 'Configuración de monitores actualizada'
     # Reportes
     REPORTE_EXPORTADO = 'REPORTE_EXPORTADO', 'Exportación de reporte'
     REPORTE_ENVIADO = 'REPORTE_ENVIADO', 'Envío de reporte por email'

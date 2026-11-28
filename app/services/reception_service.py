@@ -4,6 +4,7 @@ de los turnos de recepción generados en el Tótem Kiosco y reservas manuales en
 """
 import hashlib
 import logging
+import math
 import re
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -414,12 +415,17 @@ class ReceptionService:
         request: Optional[Any] = None
     ) -> TurnoRecepcion:
         """Marca un turno como 'En Atención' cuando la recepcionista lo convoca."""
+        from app.services.monitor_service import MonitorService
+
         turno = TurnoRecepcion.objects.select_for_update().get(id=turno_id)
         if turno.estado != EstadoTurnoRecepcion.PENDIENTE:
             raise ValidationError({'estado': f'El turno ya no está pendiente (estado: {turno.estado}).'})
 
+        ahora = timezone.now()
         turno.estado = EstadoTurnoRecepcion.EN_ATENCION
-        turno.save(update_fields=['estado', 'updated_at'])
+        turno.intentos_llamado = 1
+        turno.ultimo_llamado_at = ahora
+        turno.save(update_fields=['estado', 'intentos_llamado', 'ultimo_llamado_at', 'updated_at'])
 
         notificar_websocket_recepcion(
             'RECEPTION_UPDATED',
@@ -428,9 +434,12 @@ class ReceptionService:
                 'id': str(turno.id),
                 'numero_llamado': turno.numero_llamado,
                 'dni': turno.dni,
-                'estado': turno.estado
+                'estado': turno.estado,
+                'intentos_llamado': turno.intentos_llamado,
+                'ultimo_llamado_at': turno.ultimo_llamado_at.isoformat(),
             }
         )
+        MonitorService.notificar_llamado_admision(turno)
 
         try:
             dni_str, afiliado_str = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
@@ -453,10 +462,101 @@ class ReceptionService:
                     'ticket': turno.numero_llamado,
                     'dni': dni_str,
                     'numero_afiliado': afiliado_str,
+                    'intentos_llamado': turno.intentos_llamado,
                 }
             )
         except Exception as audit_err:
             logger.warning(f"Error registrando auditoría en llamar_turno: {audit_err}")
+
+        return turno
+
+    @staticmethod
+    @transaction.atomic
+    def rellamar_turno(
+        turno_id: str,
+        usuario: Optional[Any] = None,
+        request: Optional[Any] = None
+    ) -> TurnoRecepcion:
+        """
+        Vuelve a convocar en monitor/voz a un turno que ya está 'En Atención'.
+        Permite hasta 3 llamados totales con un cooldown mínimo de 5 segundos.
+        """
+        from app.services.monitor_service import MonitorService
+
+        turno = TurnoRecepcion.objects.select_for_update().get(id=turno_id)
+        if turno.estado != EstadoTurnoRecepcion.EN_ATENCION:
+            err = ValidationError(
+                {'estado': f'El turno debe estar En Atención para volver a llamarlo (estado: {turno.estado}).'},
+                code='invalid_state',
+            )
+            err.code = 'invalid_state'
+            raise err
+
+        if int(turno.intentos_llamado or 0) >= MonitorService.MAX_INTENTOS_LLAMADO:
+            err = ValidationError(
+                {'intentos_llamado': 'Se alcanzó el máximo de 3 llamados para este turno. Puede cancelarlo como ausente.'},
+                code='max_recalls_reached',
+            )
+            err.code = 'max_recalls_reached'
+            raise err
+
+        ahora = timezone.now()
+        if turno.ultimo_llamado_at:
+            elapsed = (ahora - turno.ultimo_llamado_at).total_seconds()
+            if elapsed < MonitorService.COOLDOWN_RELLAMADO_SEGUNDOS:
+                retry_after = max(1, math.ceil(MonitorService.COOLDOWN_RELLAMADO_SEGUNDOS - elapsed))
+                err = ValidationError(
+                    {'detail': f'Espere {retry_after}s antes de volver a llamar.'},
+                    code='cooldown_active',
+                )
+                err.code = 'cooldown_active'
+                err.retry_after = retry_after
+                raise err
+
+        turno.intentos_llamado = int(turno.intentos_llamado or 0) + 1
+        turno.ultimo_llamado_at = ahora
+        turno.save(update_fields=['intentos_llamado', 'ultimo_llamado_at', 'updated_at'])
+
+        notificar_websocket_recepcion(
+            'RECEPTION_UPDATED',
+            'TURNO_RECALLED',
+            {
+                'id': str(turno.id),
+                'numero_llamado': turno.numero_llamado,
+                'dni': turno.dni,
+                'estado': turno.estado,
+                'intentos_llamado': turno.intentos_llamado,
+                'ultimo_llamado_at': turno.ultimo_llamado_at.isoformat(),
+            }
+        )
+        MonitorService.notificar_llamado_admision(turno)
+
+        try:
+            dni_str, afiliado_str = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
+            usuario_audit = usuario if (usuario and getattr(usuario, 'is_authenticated', False)) else None
+            AuditService.registrar_evento(
+                accion=AccionAuditoria.TURNO_RELLAMADO,
+                categoria=CategoriaAuditoria.ADMISION,
+                usuario=usuario_audit,
+                resultado=ResultadoAuditoria.EXITO,
+                request=request,
+                descripcion=(
+                    f"Rellamado ({turno.intentos_llamado}/{MonitorService.MAX_INTENTOS_LLAMADO}) en Admisión — "
+                    f"Turno {turno.numero_llamado} · DNI: {dni_str}"
+                )[:255],
+                entidad_tipo='TurnoRecepcion',
+                entidad_id=str(turno.id),
+                metadata={
+                    'sector': 'admision',
+                    'turno': turno.numero_llamado,
+                    'ticket': turno.numero_llamado,
+                    'dni': dni_str,
+                    'numero_afiliado': afiliado_str,
+                    'intentos_llamado': turno.intentos_llamado,
+                }
+            )
+        except Exception as audit_err:
+            logger.warning(f"Error registrando auditoría en rellamar_turno: {audit_err}")
 
         return turno
 
@@ -469,6 +569,8 @@ class ReceptionService:
         request: Optional[Any] = None
     ) -> TurnoRecepcion:
         """Cancela un turno de recepción (ej. por ausencia del paciente en sala)."""
+        from app.services.monitor_service import MonitorService
+
         turno = TurnoRecepcion.objects.select_for_update().get(id=turno_id)
         if turno.estado in [EstadoTurnoRecepcion.FINALIZADO, EstadoTurnoRecepcion.CANCELADO]:
             raise ValidationError({'estado': f'No se puede cancelar un turno ya {turno.estado.lower()}.'})
@@ -488,6 +590,7 @@ class ReceptionService:
                 'motivo_cancelacion': turno.motivo_cancelacion
             }
         )
+        MonitorService.notificar_estado_admision(turno)
 
         try:
             dni_str, afiliado_str = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
@@ -522,6 +625,8 @@ class ReceptionService:
     @transaction.atomic
     def finalizar_turno(turno_id: str) -> TurnoRecepcion:
         """Marca un turno de recepción como finalizado por su UUID."""
+        from app.services.monitor_service import MonitorService
+
         turno = TurnoRecepcion.objects.select_for_update().get(id=turno_id)
         turno.estado = EstadoTurnoRecepcion.FINALIZADO
         turno.save(update_fields=['estado', 'updated_at'])
@@ -536,6 +641,7 @@ class ReceptionService:
                 'estado': turno.estado
             }
         )
+        MonitorService.notificar_estado_admision(turno)
         return turno
 
     @staticmethod
@@ -573,6 +679,7 @@ class ReceptionService:
         )
 
         finalizados = []
+        from app.services.monitor_service import MonitorService
         for turno in turnos:
             turno.estado = EstadoTurnoRecepcion.FINALIZADO
             turno.save(update_fields=['estado', 'updated_at'])
@@ -588,5 +695,6 @@ class ReceptionService:
                     'estado': turno.estado
                 }
             )
+            MonitorService.notificar_estado_admision(turno)
 
         return finalizados

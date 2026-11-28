@@ -292,3 +292,86 @@ class AuditoriaEventsConsumer(BaseHospitalConsumer):
         if self.is_authenticated and self.group_name:
             await self.channel_layer.group_discard(self.group_name, self.channel_name)
         logger.info(f"[WebSocket] Desconectado: AuditoriaEventsConsumer código={close_code}")
+
+
+class MonitorPublicoConsumer(BaseHospitalConsumer):
+    """
+    Canal público en tiempo real para Monitor de Admisión y seguimiento móvil QR (/mi-turno).
+    Emite exclusivamente eventos sanitizados SIN PHI.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.group_name = 'sgtp_monitor_publico_live'
+
+
+class MonitorBoxConsumer(BaseHospitalConsumer):
+    """
+    Canal en tiempo real para el Monitor de Sala de Boxes (incluye paciente_display).
+    Exige autenticación mediante mensaje { type: 'MONITOR_AUTH', token } con timeout de 5s
+    o cierre con código 4003.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.group_name = 'sgtp_monitor_box_live'
+        self.auth_timeout_task = None
+        self.is_authenticated = False
+
+    @database_sync_to_async
+    def _validate_monitor_token(self, token):
+        from app.services.monitor_service import MonitorService
+        return MonitorService.validar_token_monitor_box(token)
+
+    async def connect(self):
+        await self.accept()
+        logger.info(f"[WebSocket] MonitorBox: Conexión abierta, esperando MONITOR_AUTH ({self.channel_name})")
+        self.auth_timeout_task = asyncio.create_task(self._wait_for_auth())
+
+    async def _wait_for_auth(self):
+        try:
+            await asyncio.sleep(5)
+            if not self.is_authenticated:
+                logger.warning(f"[WebSocket] MonitorBox: Timeout de autenticación agotado ({self.channel_name})")
+                await self.send(text_data=json.dumps({
+                    'type': 'AUTH_ERROR',
+                    'detail': 'Tiempo de espera de autenticación agotado'
+                }))
+                await self.close(code=4003)
+        except asyncio.CancelledError:
+            pass
+
+    async def receive(self, text_data=None, bytes_data=None):
+        try:
+            data = json.loads(text_data) if text_data else {}
+            msg_type = data.get('type')
+
+            if msg_type == 'ping':
+                await self.send(text_data=json.dumps({'type': 'pong', 'timestamp': data.get('timestamp')}))
+                return
+
+            if msg_type == 'MONITOR_AUTH':
+                if self.auth_timeout_task and not self.auth_timeout_task.done():
+                    self.auth_timeout_task.cancel()
+
+                token = data.get('token', '')
+                is_valid = await self._validate_monitor_token(token)
+                if is_valid:
+                    self.is_authenticated = True
+                    await self.channel_layer.group_add(self.group_name, self.channel_name)
+                    await self.send(text_data=json.dumps({'type': 'AUTH_SUCCESS'}))
+                    logger.info(f"[WebSocket] MonitorBox: Token autorizado ({self.channel_name})")
+                else:
+                    await self.send(text_data=json.dumps({
+                        'type': 'AUTH_ERROR',
+                        'detail': 'Token de Monitor de Box inválido o revocado'
+                    }))
+                    await self.close(code=4003)
+                return
+        except Exception as e:
+            logger.warning(f"[MonitorBoxConsumer] Error procesando mensaje: {e}")
+
+    async def disconnect(self, close_code):
+        if self.auth_timeout_task and not self.auth_timeout_task.done():
+            self.auth_timeout_task.cancel()
+        if self.is_authenticated and self.group_name:
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        logger.info(f"[WebSocket] Desconectado: MonitorBoxConsumer código={close_code}")

@@ -16,4 +16,8 @@ websocket_urlpatterns = [
 
     # NUEVA RUTA: Auditoría Operacional y Actividad en Vivo (Jefa y Admin)
     re_path(r'^ws/auditoria/?$', consumers.AuditoriaEventsConsumer.as_asgi()),
+
+    # Monitores de Sala de Espera y QR Mi Turno
+    re_path(r'^ws/monitor-publico/?$', consumers.MonitorPublicoConsumer.as_asgi()),
+    re_path(r'^ws/monitor-box/?$', consumers.MonitorBoxConsumer.as_asgi()),
 ]

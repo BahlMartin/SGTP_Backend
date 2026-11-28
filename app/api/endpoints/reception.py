@@ -27,6 +27,8 @@ class TurnoRecepcionSerializer(serializers.ModelSerializer):
             'categoria_label',
             'estado',
             'motivo_cancelacion',
+            'intentos_llamado',
+            'ultimo_llamado_at',
             'created_at',
             'updated_at'
         ]
@@ -190,6 +192,45 @@ class TurnoRecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         except (DjangoValidationError, DRFValidationError) as exc:
             detail = exc.message_dict if hasattr(exc, 'message_dict') else str(exc)
             return Response({'error': detail}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=['post'], url_path='rellamar', permission_classes=[AllowAny])
+    def rellamar_paciente(self, request, pk=None):
+        """
+        Vuelve a convocar en monitor/voz un turno que se encuentra 'En Atencion'.
+        Máximo 3 llamados totales con cooldown de 5 segundos (429).
+        """
+        try:
+            turno = ReceptionService.rellamar_turno(
+                pk,
+                usuario=request.user,
+                request=request
+            )
+            return Response(TurnoRecepcionSerializer(turno).data, status=status.HTTP_200_OK)
+        except TurnoRecepcion.DoesNotExist:
+            return Response({'error': 'Turno no encontrado.'}, status=status.HTTP_404_NOT_FOUND)
+        except (DjangoValidationError, DRFValidationError) as exc:
+            detail, code = _extract_validation_error(exc)
+            if isinstance(detail, dict):
+                for key in ('detail', 'intentos_llamado', 'estado'):
+                    if key in detail and detail[key]:
+                        val = detail[key]
+                        detail = val[0] if isinstance(val, list) else val
+                        break
+            if code == 'cooldown_active':
+                retry_after = getattr(exc, 'retry_after', 5)
+                return Response(
+                    {
+                        'error': detail,
+                        'detail': detail,
+                        'code': 'cooldown_active',
+                        'retry_after': retry_after,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+            return Response(
+                {'error': detail, 'detail': detail, 'code': code or 'invalid_recall'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
     @action(detail=True, methods=['post'], url_path='finalizar', permission_classes=[AllowAny])
     def finalizar_paciente(self, request, pk=None):

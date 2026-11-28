@@ -222,6 +222,8 @@ class TicketDetailSerializer(serializers.ModelSerializer):
             'fecha_estimada_entrega',
             'demora_horas_max',
             'estudio_mayor_demora',
+            'intentos_llamado',
+            'ultimo_llamado_at',
         ]
         read_only_fields = fields
 

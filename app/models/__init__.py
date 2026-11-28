@@ -47,6 +47,11 @@ from app.models.reception import (
     EstadoTurnoRecepcion,
     CategoriaTurnoRecepcion,
 )
+from app.models.monitor import (
+    FormatoNombreBox,
+    ConfiguracionMonitores,
+    SuscripcionPushTurno,
+)
 
 __all__ = [
     'SoftDeleteModel',
@@ -90,4 +95,7 @@ __all__ = [
     'ReservaNumeroManual',
     'EstadoTurnoRecepcion',
     'CategoriaTurnoRecepcion',
+    'FormatoNombreBox',
+    'ConfiguracionMonitores',
+    'SuscripcionPushTurno',
 ]

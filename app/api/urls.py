@@ -18,4 +18,5 @@ urlpatterns = [
     path('sla/', include('app.api.endpoints.sla')),
     path('auditoria/', include('app.api.endpoints.audit')),
     path('turnos-recepcion/', include('app.api.endpoints.reception')),
+    path('monitores/', include('app.api.endpoints.monitors')),
 ]

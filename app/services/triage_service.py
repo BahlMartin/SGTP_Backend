@@ -3,6 +3,7 @@ Capa de Servicios de Triage y Despacho Asistencial Multibox.
 Implementa el algoritmo estricto de priorización asistencial, despacho de Box 1 vs Boxes estándar,
 concurrencia atómica con select_for_update(skip_locked=True) y ventana de inmutabilidad de 24h.
 """
+import math
 from typing import Optional, Dict, Any, Tuple, Union
 from datetime import timedelta
 from django.db import transaction, models
@@ -147,9 +148,12 @@ class TriageService:
             return None, None
 
         # Transición de estados
+        ahora = timezone.now()
         ticket_seleccionado.estado = EstadoTicket.EN_ATENCION
         ticket_seleccionado.box_actual = box
-        ticket_seleccionado.save(update_fields=['estado', 'box_actual'])
+        ticket_seleccionado.intentos_llamado = 1
+        ticket_seleccionado.ultimo_llamado_at = ahora
+        ticket_seleccionado.save(update_fields=['estado', 'box_actual', 'intentos_llamado', 'ultimo_llamado_at'])
 
         # Garantizar exclusividad: liberar al personal de cualquier otro box previo
         Box.objects.filter(personal_actual=personal).exclude(pk=box.pk).update(personal_actual=None)
@@ -166,6 +170,102 @@ class TriageService:
         )
 
         return ticket_seleccionado, asignacion
+
+    @classmethod
+    @transaction.atomic
+    def rellamar_paciente_box(
+        cls,
+        box_id: int,
+        personal: Personal,
+    ) -> Tuple[Ticket, Box]:
+        """
+        Vuelve a llamar en monitor/voz al paciente actualmente en atención en el Box.
+        Reglas:
+        - Box activo y en estado 'En atencion'.
+        - Solo técnico a cargo o Jefa/Admin.
+        - Máximo 3 llamados totales por ticket (intentos_llamado < 3).
+        - Cooldown mínimo de 5 segundos entre llamados.
+        """
+        from app.services.monitor_service import MonitorService
+
+        try:
+            box = Box.objects.select_for_update().get(pk=box_id, activo=True)
+        except Box.DoesNotExist:
+            err = ValidationError(f"El Box con ID {box_id} no existe o se encuentra inactivo.", code='invalid_state')
+            err.code = 'invalid_state'
+            raise err
+
+        if box.estado != EstadoBox.EN_ATENCION:
+            err = ValidationError(
+                f"El Box {box.numero} no se encuentra en atención activa.",
+                code='invalid_state',
+            )
+            err.code = 'invalid_state'
+            raise err
+
+        es_jefa_o_admin = (
+            getattr(personal, 'rol', None) in [RolPersonal.JEFA, RolPersonal.ADMIN]
+            or getattr(personal, 'is_superuser', False)
+        )
+        if not es_jefa_o_admin and box.personal_actual_id != personal.pk:
+            raise PermissionDenied(
+                f"No está autorizado a rellamar pacientes en el Box {box.numero}. "
+                "Solo el profesional a cargo o la Jefa de Laboratorio pueden realizar esta acción."
+            )
+
+        asignacion = (
+            AsignacionesBox.objects.select_for_update()
+            .filter(box=box, fecha_hora_final__isnull=True)
+            .order_by('-fecha_hora_inicio')
+            .first()
+        )
+        if not asignacion or not asignacion.ticket_id:
+            err = ValidationError(
+                f"No hay una atención activa con ticket asociado para el Box {box.numero}.",
+                code='invalid_state',
+            )
+            err.code = 'invalid_state'
+            raise err
+
+        ticket = (
+            Ticket.objects.select_for_update()
+            .select_related('paciente', 'personal_admision', 'box_actual')
+            .get(pk=asignacion.ticket_id, is_deleted=False)
+        )
+        if ticket.estado != EstadoTicket.EN_ATENCION:
+            err = ValidationError(
+                f"El ticket {ticket.num_totem} no está En Atención (estado: {ticket.estado}).",
+                code='invalid_state',
+            )
+            err.code = 'invalid_state'
+            raise err
+
+        if int(ticket.intentos_llamado or 0) >= MonitorService.MAX_INTENTOS_LLAMADO:
+            err = ValidationError(
+                "Se alcanzó el máximo de 3 llamados para este paciente. Puede cancelar la atención como ausente.",
+                code='max_recalls_reached',
+            )
+            err.code = 'max_recalls_reached'
+            raise err
+
+        ahora = timezone.now()
+        if ticket.ultimo_llamado_at:
+            elapsed = (ahora - ticket.ultimo_llamado_at).total_seconds()
+            if elapsed < MonitorService.COOLDOWN_RELLAMADO_SEGUNDOS:
+                retry_after = max(1, math.ceil(MonitorService.COOLDOWN_RELLAMADO_SEGUNDOS - elapsed))
+                err = ValidationError(
+                    f"Espere {retry_after}s antes de volver a llamar al paciente.",
+                    code='cooldown_active',
+                )
+                err.code = 'cooldown_active'
+                err.retry_after = retry_after
+                raise err
+
+        ticket.intentos_llamado = int(ticket.intentos_llamado or 0) + 1
+        ticket.ultimo_llamado_at = ahora
+        ticket.save(update_fields=['intentos_llamado', 'ultimo_llamado_at'])
+
+        return ticket, box
 
     @classmethod
     def calcular_fecha_estimada_entrega(
@@ -511,6 +611,7 @@ class TriageService:
         for box in boxes_afectados:
             # Cerrar asignaciones abiertas si quedaron pendientes
             asig_abierta = box.asignaciones.select_for_update().filter(fecha_hora_final__isnull=True).first()
+            ticket_cancelado = None
             if asig_abierta:
                 asig_abierta.fecha_hora_final = ahora
                 asig_abierta.motivo_cierre = MotivoCierreBox.CANCELADO
@@ -520,6 +621,7 @@ class TriageService:
                     asig_abierta.ticket.box_actual = None
                     asig_abierta.ticket.estado = EstadoTicket.CANCELADO
                     asig_abierta.ticket.save(update_fields=['box_actual', 'estado'])
+                    ticket_cancelado = asig_abierta.ticket
 
             box.personal_actual = None
             if box.estado != EstadoBox.FUERA_DE_SERVICIO:
@@ -527,6 +629,10 @@ class TriageService:
                 box.save(update_fields=['personal_actual', 'estado'])
             else:
                 box.save(update_fields=['personal_actual'])
+
+            if ticket_cancelado:
+                from app.services.monitor_service import MonitorService
+                MonitorService.notificar_estado_box(ticket_cancelado, box)
 
         return boxes_afectados.count()
 

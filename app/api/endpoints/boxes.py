@@ -39,6 +39,7 @@ from app.services.audit_service import AuditService
 from app.models.audit import AccionAuditoria, ResultadoAuditoria, CategoriaAuditoria
 from app.core.permissions import IsBoxOrJefa
 from app.services.ticket_service import TicketService
+from app.services.monitor_service import MonitorService
 
 
 def _extraer_traza_paciente(ticket: Ticket | None) -> tuple[str, str, str]:
@@ -254,6 +255,7 @@ class BoxViewSet(viewsets.ModelViewSet):
         box.refresh_from_db()
         notificar_monitor_operativo_box(box)
         notificar_actualizacion_reportes()
+        MonitorService.notificar_llamado_box(ticket, box)
 
         turno_str, dni_str, afiliado_str = _extraer_traza_paciente(ticket)
         AuditService.registrar_evento(
@@ -286,6 +288,111 @@ class BoxViewSet(viewsets.ModelViewSet):
                 "asignacion_id": asignacion.id if asignacion else None
             },
             status=status.HTTP_200_OK
+        )
+
+    @action(detail=True, methods=['post'], url_path='rellamar', permission_classes=[IsBoxOrJefa])
+    def rellamar(self, request: Request, pk: str = None) -> Response:
+        """
+        Vuelve a llamar en monitor/voz al paciente actualmente en atención en el Box.
+        Máximo 3 llamados totales con cooldown mínimo de 5 segundos (HTTP 429).
+        """
+        box = self.get_object()
+        try:
+            ticket, box = TriageService.rellamar_paciente_box(
+                box_id=box.id,
+                personal=request.user,
+            )
+        except DjangoValidationError as e:
+            code = getattr(e, 'code', None)
+            detail_msg = e.messages[0] if hasattr(e, 'messages') and e.messages else str(e)
+            if code == 'cooldown_active':
+                retry_after = getattr(e, 'retry_after', 5)
+                return Response(
+                    {
+                        "detail": detail_msg,
+                        "error": detail_msg,
+                        "code": "cooldown_active",
+                        "retry_after": retry_after,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+            return Response(
+                {
+                    "detail": detail_msg,
+                    "error": detail_msg,
+                    "code": code or "invalid_recall",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ticket_serialized = TicketDetailSerializer(ticket).data
+        channel_layer = get_channel_layer()
+        if channel_layer:
+            llamado_payload = {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'TICKET_LLAMADO',
+                    'action': 'TICKET_LLAMADO',
+                    'data': {
+                        'ticket_id': str(ticket.id_ticket),
+                        'box_numero': box.numero,
+                        'llamado': ticket.num_totem,
+                        'intentos_llamado': ticket.intentos_llamado,
+                        'ticket': ticket_serialized,
+                    }
+                }
+            }
+            async_to_sync(channel_layer.group_send)('sgtp_queue_live', llamado_payload)
+            async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', llamado_payload)
+
+            ticket_updated_payload = {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'TICKET_UPDATED',
+                    'action': 'TICKET_LLAMADO',
+                    'data': {
+                        'ticket_id': str(ticket.id_ticket),
+                        'box_numero': box.numero,
+                        'llamado': ticket.num_totem,
+                        'intentos_llamado': ticket.intentos_llamado,
+                        'ticket': ticket_serialized,
+                    }
+                }
+            }
+            async_to_sync(channel_layer.group_send)('sgtp_tickets_live', ticket_updated_payload)
+
+        MonitorService.notificar_llamado_box(ticket, box)
+
+        turno_str, dni_str, afiliado_str = _extraer_traza_paciente(ticket)
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.PACIENTE_RELLAMADO,
+            categoria=CategoriaAuditoria.BOX,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=(
+                f"Rellamado ({ticket.intentos_llamado}/{MonitorService.MAX_INTENTOS_LLAMADO}) en Box {box.numero} — "
+                f"Turno {turno_str} · DNI: {dni_str}"
+            )[:255],
+            entidad_tipo='Ticket',
+            entidad_id=ticket.pk,
+            metadata={
+                'sector': 'box',
+                'box': f'Box {box.numero}',
+                'turno': turno_str,
+                'ticket': turno_str,
+                'dni': dni_str,
+                'numero_afiliado': afiliado_str,
+                'intentos_llamado': ticket.intentos_llamado,
+            },
+            request=request,
+        )
+
+        return Response(
+            {
+                "mensaje": f"Paciente rellamado ({ticket.intentos_llamado}/{MonitorService.MAX_INTENTOS_LLAMADO}) al Box {box.numero}.",
+                "ticket": ticket_serialized,
+            },
+            status=status.HTTP_200_OK,
         )
 
     @action(detail=True, methods=['post'], url_path='modificar-estudios', permission_classes=[IsBoxOrJefa])
@@ -465,6 +572,10 @@ class BoxViewSet(viewsets.ModelViewSet):
                 }
                 async_to_sync(channel_layer.group_send)('sgtp_tickets_live', cerrar_payload)
                 async_to_sync(channel_layer.group_send)('sgtp_queue_live', cerrar_payload)
+
+            MonitorService.notificar_estado_box(ticket_instancia, box)
+
+            if channel_layer:
 
                 if notif:
                     paciente = getattr(ticket_instancia, 'paciente', None)

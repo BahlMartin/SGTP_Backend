@@ -77,7 +77,9 @@ class BoxSerializer(serializers.ModelSerializer):
                 'id_ticket': str(ticket.id_ticket),
                 'num_totem': ticket.num_totem,
                 'clasificacion_triage': ticket.clasificacion_triage,
-                'paciente_nombre': f"{paciente.apellidos}, {paciente.nombre}" if paciente else "Paciente s/d"
+                'paciente_nombre': f"{paciente.apellidos}, {paciente.nombre}" if paciente else "Paciente s/d",
+                'intentos_llamado': ticket.intentos_llamado,
+                'ultimo_llamado_at': ticket.ultimo_llamado_at.isoformat() if ticket.ultimo_llamado_at else None,
             }
         return None
 

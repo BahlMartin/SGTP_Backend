@@ -94,6 +94,16 @@ class Ticket(SoftDeleteModel):
         blank=True,
         verbose_name="Fecha Estimada de Entrega de Resultados"
     )
+    intentos_llamado = models.PositiveSmallIntegerField(
+        default=0,
+        verbose_name="Cantidad de Llamados en Box"
+    )
+    ultimo_llamado_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        db_index=True,
+        verbose_name="Fecha y Hora del Último Llamado en Box"
+    )
 
     class Meta:
         db_table = 'sgtp_ticket'

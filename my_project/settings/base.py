@@ -74,6 +74,7 @@ OCR_VISION_TIMEOUT_SECONDS = env.float('OCR_VISION_TIMEOUT_SECONDS', default=20.
 
 CORS_ALLOW_HEADERS = list(default_headers) + [
     'authorization',
+    'x-monitor-token',
 ]
 
 # ==============================================================================
@@ -279,4 +280,12 @@ AUDITORIA_RETENCION_DIAS = env.int('AUDITORIA_RETENCION_DIAS', default=365)
 AUDITORIA_REDES_CONFIABLES = env.list('AUDITORIA_REDES_CONFIABLES', default=[])
 GEOIP_DB_PATH = env('GEOIP_DB_PATH', default=str(BASE_DIR / 'geoip' / 'dbip-city-lite.mmdb'))
 DB_LIMITE_MB = env.int('DB_LIMITE_MB', default=500)
+
+# ==============================================================================
+# 13. MONITORES DE SALA, TTS Y WEB PUSH (VAPID)
+# ==============================================================================
+VAPID_PUBLIC_KEY = env('VAPID_PUBLIC_KEY', default='')
+VAPID_PRIVATE_KEY = env('VAPID_PRIVATE_KEY', default='')
+VAPID_SUBJECT = env('VAPID_SUBJECT', default='mailto:sgtp@hospital.local')
+MONITOR_BOX_DEFAULT_PASSCODE = env('MONITOR_BOX_DEFAULT_PASSCODE', default='')
 

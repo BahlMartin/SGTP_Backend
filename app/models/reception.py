@@ -69,6 +69,16 @@ class TurnoRecepcion(models.Model):
         null=True,
         verbose_name="Motivo de Cancelación / Ausencia"
     )
+    intentos_llamado = models.PositiveSmallIntegerField(
+        default=0,
+        verbose_name="Cantidad de Llamados en Recepción"
+    )
+    ultimo_llamado_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        db_index=True,
+        verbose_name="Fecha y Hora del Último Llamado"
+    )
     created_at = models.DateTimeField(
         auto_now_add=True,
         db_index=True,
