@@ -79,7 +79,7 @@ class TriageService:
         6. Actualiza estados de Box y Ticket a 'En Atencion' y crea el registro en AsignacionesBox.
         """
         try:
-            box = Box.objects.select_for_update().select_related('personal_actual').get(pk=box_id, activo=True)
+            box = Box.objects.select_for_update().get(pk=box_id, activo=True)
         except Box.DoesNotExist:
             raise ValidationError(f"El Box con ID {box_id} no existe o se encuentra inactivo.")
 

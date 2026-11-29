@@ -191,7 +191,7 @@ class BoxViewSet(viewsets.ModelViewSet):
         )
 
         with transaction.atomic():
-            box = Box.objects.select_for_update().select_related('personal_actual').get(pk=box.pk)
+            box = Box.objects.select_for_update().get(pk=box.pk)
             if not es_jefa_o_admin:
                 if box.estado == EstadoBox.EN_ATENCION or (
                     box.personal_actual_id is not None
