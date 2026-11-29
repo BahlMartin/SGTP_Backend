@@ -13,9 +13,11 @@ app.config_from_object('django.conf:settings', namespace='CELERY')
 # Autodescubrimiento de tareas en apps registradas
 app.autodiscover_tasks()
 
-# Configuración de Celery Beat: Reporte Diario consolidado a las 23:59 UTC
+# Configuración de Celery Beat: Reporte Diario consolidado a las 23:59 hora Argentina
+app.conf.timezone = 'America/Argentina/Buenos_Aires'
+app.conf.enable_utc = False
 app.conf.beat_schedule = {
-    'generar-y-enviar-reporte-diario-2359-utc': {
+    'generar-y-enviar-reporte-diario-2359-art': {
         'task': 'app.tasks.tarea_consolidar_y_enviar_reporte_diario',
         'schedule': crontab(hour=23, minute=59),
     },

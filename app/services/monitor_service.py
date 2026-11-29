@@ -10,10 +10,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.db import transaction
 from django.utils import timezone
+from rest_framework.permissions import BasePermission
 
 from app.core.audit_context import resolver_ip_cliente
 from app.models.audit import AccionAuditoria, CategoriaAuditoria, ResultadoAuditoria
@@ -43,8 +45,13 @@ class MonitorService:
 
     MAX_INTENTOS_LLAMADO = 3
     COOLDOWN_RELLAMADO_SEGUNDOS = 5
-    MAX_INTENTOS_CLAVE_BOX = 3
+    MAX_INTENTOS_LOCKOUT_IP = 5
+    MAX_INTENTOS_CLAVE_BOX = MAX_INTENTOS_LOCKOUT_IP
+    LOCKOUT_IP_SECONDS = 15 * 60
+    KIOSK_PASSCODE_MIN_LENGTH = 8
     HISTORIAL_MONITOR_LIMIT = 8
+    SCOPE_MONITOR_BOX = 'monitor_box'
+    SCOPE_TOTEM = 'totem'
     TOKEN_SALT = 'sgtp.monitor_box.access'
     TOKEN_MAX_AGE_SECONDS = 60 * 60 * 24 * 30  # 30 días (revocado al cambiar token_version)
 
@@ -339,29 +346,58 @@ class MonitorService:
         }
 
     # ==========================================================================
-    # SEGURIDAD DE MONITOR BOX (PASSCODE, LOCKOUT, TOKEN VERSIONADO)
+    # SEGURIDAD DE KIOSCOS: MONITOR BOX & TÓTEM (LOCKOUT POR IP EN CACHÉ)
     # ==========================================================================
 
     @classmethod
-    def obtener_estado_acceso_box(cls) -> Dict[str, Any]:
+    def _kiosk_fail_cache_key(cls, scope: str, ip_cliente: str) -> str:
+        return f"kiosk_fail:{scope}:{ip_cliente}"
+
+    @classmethod
+    def _kiosk_lock_cache_key(cls, scope: str, ip_cliente: str) -> str:
+        return f"kiosk_lock:{scope}:{ip_cliente}"
+
+    @classmethod
+    def _resolver_ip(cls, request: Optional[Any]) -> str:
+        if request is None:
+            return '127.0.0.1'
+        ip = resolver_ip_cliente(request)[0]
+        return str(ip or '127.0.0.1').strip() or '127.0.0.1'
+
+    @classmethod
+    def obtener_estado_acceso_kiosco(cls, scope: str, request: Optional[Any] = None) -> Dict[str, Any]:
         config = ConfiguracionMonitores.get_solo()
+        ip_cliente = cls._resolver_ip(request)
+        lock_data = cache.get(cls._kiosk_lock_cache_key(scope, ip_cliente))
+        clave_configurada = (
+            bool(config.clave_totem_hash)
+            if scope == cls.SCOPE_TOTEM
+            else bool(config.clave_box_hash)
+        )
+        bloqueado = bool(lock_data)
+        bloqueado_en = lock_data.get('bloqueado_en') if isinstance(lock_data, dict) else None
         return {
-            'bloqueado': config.monitor_box_bloqueado,
-            'clave_configurada': bool(config.clave_box_hash),
-            'intentos_fallidos': config.intentos_fallidos_box,
-            'intentos_fallidos_box': config.intentos_fallidos_box,
-            'max_intentos': cls.MAX_INTENTOS_CLAVE_BOX,
-            'intentos_restantes': max(0, cls.MAX_INTENTOS_CLAVE_BOX - config.intentos_fallidos_box),
-            'bloqueado_en': config.bloqueado_en.isoformat() if config.bloqueado_en else None,
+            'bloqueado': bloqueado,
+            'clave_configurada': clave_configurada,
+            'max_intentos': cls.MAX_INTENTOS_LOCKOUT_IP,
+            'bloqueado_en': bloqueado_en,
         }
 
     @classmethod
-    def generar_token_monitor_box(cls, token_version: int) -> str:
-        signer = TimestampSigner(salt=cls.TOKEN_SALT)
-        return signer.sign_object({'scope': 'monitor_box', 'v': int(token_version)})
+    def obtener_estado_acceso_box(cls, request: Optional[Any] = None) -> Dict[str, Any]:
+        return cls.obtener_estado_acceso_kiosco(cls.SCOPE_MONITOR_BOX, request=request)
 
     @classmethod
-    def validar_token_monitor_box(cls, token: Optional[str]) -> bool:
+    def obtener_estado_acceso_totem(cls, request: Optional[Any] = None) -> Dict[str, Any]:
+        return cls.obtener_estado_acceso_kiosco(cls.SCOPE_TOTEM, request=request)
+
+    @classmethod
+    def generar_token_kiosco(cls, scope: str, token_version: int) -> str:
+        signer = TimestampSigner(salt=cls.TOKEN_SALT)
+        return signer.sign_object({'scope': scope, 'v': int(token_version)})
+
+    @classmethod
+    def validar_token_kiosco(cls, scope: str, token: Optional[str]) -> bool:
         token_str = str(token or '').strip()
         if not token_str:
             return False
@@ -371,72 +407,100 @@ class MonitorService:
         except (BadSignature, SignatureExpired):
             return False
 
-        if not isinstance(payload, dict) or payload.get('scope') != 'monitor_box':
+        if not isinstance(payload, dict) or payload.get('scope') != scope:
             return False
 
         config = ConfiguracionMonitores.get_solo()
-        if config.monitor_box_bloqueado or not config.clave_box_hash:
-            return False
-        return payload.get('v') == config.token_version
+        if scope == cls.SCOPE_MONITOR_BOX:
+            if not config.clave_box_hash:
+                return False
+            return payload.get('v') == config.token_version
+        if scope == cls.SCOPE_TOTEM:
+            if not config.clave_totem_hash:
+                return False
+            return payload.get('v') == config.token_version_totem
+        return False
 
     @classmethod
-    @transaction.atomic
-    def verificar_clave_box(cls, clave: str, request: Optional[Any] = None) -> Tuple[int, Dict[str, Any]]:
-        """
-        Verifica la clave de desbloqueo del Monitor de Box.
-        Retorna (http_status, payload_dict):
-        - 400 si no hay clave configurada.
-        - 423 si está bloqueado (o acaba de bloquearse al 3er fallo).
-        - 401 en intento fallido 1 o 2.
-        - 200 con token firmado TimestampSigner en éxito.
-        """
-        config = ConfiguracionMonitores.get_solo(for_update=True)
+    def generar_token_monitor_box(cls, token_version: int) -> str:
+        return cls.generar_token_kiosco(cls.SCOPE_MONITOR_BOX, token_version)
 
-        if not config.clave_box_hash:
+    @classmethod
+    def validar_token_monitor_box(cls, token: Optional[str]) -> bool:
+        return cls.validar_token_kiosco(cls.SCOPE_MONITOR_BOX, token)
+
+    @classmethod
+    def generar_token_totem(cls, token_version: int) -> str:
+        return cls.generar_token_kiosco(cls.SCOPE_TOTEM, token_version)
+
+    @classmethod
+    def validar_token_totem(cls, token: Optional[str]) -> bool:
+        return cls.validar_token_kiosco(cls.SCOPE_TOTEM, token)
+
+    @classmethod
+    def verificar_clave_kiosco(
+        cls,
+        scope: str,
+        clave: str,
+        request: Optional[Any] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """
+        Verifica la clave de desbloqueo del kiosco ('monitor_box' o 'totem') con lockout
+        por IP en caché (5 fallos / 15 min) sin revocar tokens activos ni bloquear el
+        dispositivo globalmente.
+        """
+        config = ConfiguracionMonitores.get_solo()
+        is_totem = scope == cls.SCOPE_TOTEM
+        clave_hash = config.clave_totem_hash if is_totem else config.clave_box_hash
+        token_version = config.token_version_totem if is_totem else config.token_version
+        label = 'Tótem' if is_totem else 'Monitor de Box'
+        lock_err_code = 'TOTEM_LOCKED' if is_totem else 'MONITOR_BOX_LOCKED'
+
+        if not clave_hash:
             return 400, {
                 'error': 'NO_PASSCODE_CONFIGURED',
-                'detail': 'No hay clave configurada para el Monitor de Box. Solicite a Jefatura definir una.',
-                'bloqueado': config.monitor_box_bloqueado,
-            }
-
-        if config.monitor_box_bloqueado:
-            return 423, {
-                'error': 'MONITOR_BOX_LOCKED',
-                'detail': 'Monitor de Box bloqueado por múltiples intentos fallidos. Solicite restitución a Jefatura.',
-                'bloqueado': True,
-                'intentos_fallidos': config.intentos_fallidos_box,
-                'intentos_restantes': 0,
-                'max_intentos': cls.MAX_INTENTOS_CLAVE_BOX,
-                'bloqueado_en': config.bloqueado_en.isoformat() if config.bloqueado_en else None,
-            }
-
-        clave_str = str(clave or '')
-        if check_password(clave_str, config.clave_box_hash):
-            config.intentos_fallidos_box = 0
-            config.save(update_fields=['intentos_fallidos_box', 'updated_at'])
-            token = cls.generar_token_monitor_box(config.token_version)
-            return 200, {
-                'ok': True,
-                'token': token,
-                'token_version': config.token_version,
+                'detail': f'No hay clave configurada para el {label}. Solicite a Jefatura definir una.',
                 'bloqueado': False,
             }
 
-        # Intento fallido
-        ip_cliente = resolver_ip_cliente(request)[0] if request else '127.0.0.1'
-        config.intentos_fallidos_box += 1
-        config.ultima_ip_fallo = ip_cliente
+        ip_cliente = cls._resolver_ip(request)
+        fail_key = cls._kiosk_fail_cache_key(scope, ip_cliente)
+        lock_key = cls._kiosk_lock_cache_key(scope, ip_cliente)
 
-        if config.intentos_fallidos_box >= cls.MAX_INTENTOS_CLAVE_BOX:
-            config.monitor_box_bloqueado = True
-            config.bloqueado_en = timezone.now()
-            config.save(update_fields=[
-                'intentos_fallidos_box',
-                'ultima_ip_fallo',
-                'monitor_box_bloqueado',
-                'bloqueado_en',
-                'updated_at',
-            ])
+        lock_data = cache.get(lock_key)
+        if lock_data:
+            bloqueado_en = lock_data.get('bloqueado_en') if isinstance(lock_data, dict) else None
+            return 423, {
+                'error': lock_err_code,
+                'detail': (
+                    f'Demasiados intentos fallidos en {label} desde esta dirección IP. '
+                    'Reintente en 15 minutos.'
+                ),
+                'bloqueado': True,
+                'bloqueado_en': bloqueado_en,
+                'max_intentos': cls.MAX_INTENTOS_LOCKOUT_IP,
+                'retry_after': cls.LOCKOUT_IP_SECONDS,
+            }
+
+        clave_str = str(clave or '')
+        if check_password(clave_str, clave_hash):
+            cache.delete(fail_key)
+            cache.delete(lock_key)
+            token = cls.generar_token_kiosco(scope, token_version)
+            return 200, {
+                'ok': True,
+                'token': token,
+                'token_version': token_version,
+                'bloqueado': False,
+            }
+
+        # Intento fallido por IP en caché (sin bloqueo global ni revocación de tokens activos)
+        intentos = int(cache.get(fail_key) or 0) + 1
+        cache.set(fail_key, intentos, cls.LOCKOUT_IP_SECONDS)
+
+        if intentos >= cls.MAX_INTENTOS_LOCKOUT_IP:
+            bloqueado_en_iso = timezone.now().isoformat()
+            cache.set(lock_key, {'bloqueado_en': bloqueado_en_iso}, cls.LOCKOUT_IP_SECONDS)
             try:
                 AuditService.registrar_evento(
                     accion=AccionAuditoria.MONITOR_BOX_BLOQUEADO,
@@ -444,42 +508,34 @@ class MonitorService:
                     usuario=None,
                     resultado=ResultadoAuditoria.DENEGADO,
                     descripcion=(
-                        f"Monitor de Box bloqueado automáticamente tras {config.intentos_fallidos_box} "
-                        f"intentos fallidos desde IP {ip_cliente}"
+                        f"Bloqueo temporal por IP ({ip_cliente}) en {label} "
+                        f"tras {intentos} intentos fallidos"
                     )[:255],
                     entidad_tipo='ConfiguracionMonitores',
                     entidad_id='1',
                     metadata={
-                        'intentos_fallidos': config.intentos_fallidos_box,
+                        'scope': scope,
+                        'intentos_fallidos': intentos,
                         'ip': ip_cliente,
+                        'lockout_seconds': cls.LOCKOUT_IP_SECONDS,
                     },
                     request=request,
                 )
             except Exception as err:
-                logger.warning(f"Error auditando MONITOR_BOX_BLOQUEADO: {err}")
-
-            emitir_evento_ws(
-                'sgtp_monitor_operativo',
-                'MONITOR_BOX_BLOQUEADO',
-                {
-                    'bloqueado': True,
-                    'intentos_fallidos_box': config.intentos_fallidos_box,
-                    'bloqueado_en': config.bloqueado_en.isoformat() if config.bloqueado_en else None,
-                    'ultima_ip_fallo': config.ultima_ip_fallo,
-                },
-            )
+                logger.warning(f"Error auditando bloqueo IP ({scope}): {err}")
 
             return 423, {
-                'error': 'MONITOR_BOX_LOCKED',
-                'detail': 'Monitor de Box bloqueado tras 3 intentos fallidos. Solicite restitución a Jefatura.',
+                'error': lock_err_code,
+                'detail': (
+                    f'Demasiados intentos fallidos en {label} desde esta dirección IP. '
+                    'Reintente en 15 minutos.'
+                ),
                 'bloqueado': True,
-                'intentos_fallidos': config.intentos_fallidos_box,
-                'intentos_restantes': 0,
-                'max_intentos': cls.MAX_INTENTOS_CLAVE_BOX,
-                'bloqueado_en': config.bloqueado_en.isoformat() if config.bloqueado_en else None,
+                'bloqueado_en': bloqueado_en_iso,
+                'max_intentos': cls.MAX_INTENTOS_LOCKOUT_IP,
+                'retry_after': cls.LOCKOUT_IP_SECONDS,
             }
 
-        config.save(update_fields=['intentos_fallidos_box', 'ultima_ip_fallo', 'updated_at'])
         try:
             AuditService.registrar_evento(
                 accion=AccionAuditoria.MONITOR_BOX_ACCESO_FALLIDO,
@@ -487,29 +543,36 @@ class MonitorService:
                 usuario=None,
                 resultado=ResultadoAuditoria.FALLO,
                 descripcion=(
-                    f"Intento fallido ({config.intentos_fallidos_box}/{cls.MAX_INTENTOS_CLAVE_BOX}) "
-                    f"de desbloqueo del Monitor de Box desde IP {ip_cliente}"
+                    f"Intento fallido ({intentos}/{cls.MAX_INTENTOS_LOCKOUT_IP}) "
+                    f"de desbloqueo en {label} desde IP {ip_cliente}"
                 )[:255],
                 entidad_tipo='ConfiguracionMonitores',
                 entidad_id='1',
                 metadata={
-                    'intentos_fallidos': config.intentos_fallidos_box,
+                    'scope': scope,
+                    'intentos_fallidos': intentos,
                     'ip': ip_cliente,
                 },
                 request=request,
             )
         except Exception as err:
-            logger.warning(f"Error auditando MONITOR_BOX_ACCESO_FALLIDO: {err}")
+            logger.warning(f"Error auditando acceso fallido ({scope}): {err}")
 
-        restantes = max(0, cls.MAX_INTENTOS_CLAVE_BOX - config.intentos_fallidos_box)
         return 401, {
             'error': 'INVALID_PASSCODE',
-            'detail': f'Clave incorrecta. Le quedan {restantes} intento(s).',
+            'detail': 'Clave incorrecta.',
             'bloqueado': False,
-            'intentos_fallidos': config.intentos_fallidos_box,
-            'intentos_restantes': restantes,
-            'max_intentos': cls.MAX_INTENTOS_CLAVE_BOX,
         }
+
+    @classmethod
+    def verificar_clave_box(cls, clave: str, request: Optional[Any] = None) -> Tuple[int, Dict[str, Any]]:
+        """Verifica la clave de desbloqueo del Monitor de Box con lockout por IP en caché."""
+        return cls.verificar_clave_kiosco(cls.SCOPE_MONITOR_BOX, clave, request=request)
+
+    @classmethod
+    def verificar_clave_totem(cls, clave: str, request: Optional[Any] = None) -> Tuple[int, Dict[str, Any]]:
+        """Verifica la clave de desbloqueo del Tótem con lockout por IP en caché."""
+        return cls.verificar_clave_kiosco(cls.SCOPE_TOTEM, clave, request=request)
 
     @classmethod
     def obtener_configuracion_admin(cls) -> Dict[str, Any]:
@@ -521,9 +584,13 @@ class MonitorService:
             'velocidad_voz': config.velocidad_voz,
             'voces_disponibles': TTSService.VOCES_DISPONIBLES,
             'clave_configurada': bool(config.clave_box_hash),
+            'clave_box_configurada': bool(config.clave_box_hash),
+            'clave_totem_configurada': bool(config.clave_totem_hash),
             'token_version': config.token_version,
+            'token_version_totem': config.token_version_totem,
             'intentos_fallidos_box': config.intentos_fallidos_box,
-            'max_intentos_box': cls.MAX_INTENTOS_CLAVE_BOX,
+            'max_intentos_box': cls.MAX_INTENTOS_LOCKOUT_IP,
+            'max_intentos_totem': cls.MAX_INTENTOS_LOCKOUT_IP,
             'monitor_box_bloqueado': config.monitor_box_bloqueado,
             'bloqueado': config.monitor_box_bloqueado,
             'bloqueado_en': config.bloqueado_en.isoformat() if config.bloqueado_en else None,
@@ -535,6 +602,7 @@ class MonitorService:
     @transaction.atomic
     def desbloquear_monitor_box(cls, usuario: Any, request: Optional[Any] = None) -> Dict[str, Any]:
         config = ConfiguracionMonitores.get_solo(for_update=True)
+        ip_previa = config.ultima_ip_fallo
         config.monitor_box_bloqueado = False
         config.intentos_fallidos_box = 0
         config.bloqueado_en = None
@@ -548,6 +616,10 @@ class MonitorService:
             'actualizado_por',
             'updated_at',
         ])
+
+        for ip_clear in {ip_previa, cls._resolver_ip(request), '127.0.0.1'} - {''}:
+            cache.delete(cls._kiosk_fail_cache_key(cls.SCOPE_MONITOR_BOX, ip_clear))
+            cache.delete(cls._kiosk_lock_cache_key(cls.SCOPE_MONITOR_BOX, ip_clear))
 
         try:
             AuditService.registrar_evento(
@@ -596,6 +668,7 @@ class MonitorService:
     ) -> Dict[str, Any]:
         config = ConfiguracionMonitores.get_solo(for_update=True)
         passcode_changed = False
+        totem_passcode_changed = False
         cambios = []
 
         if 'formato_nombre_box' in data and data['formato_nombre_box'] is not None:
@@ -633,8 +706,13 @@ class MonitorService:
         nueva_clave = data.get('nueva_clave_box')
         if nueva_clave is not None and str(nueva_clave) != '':
             clave_limpia = str(nueva_clave).strip()
-            if len(clave_limpia) < 4:
-                raise ValidationError({'nueva_clave_box': 'La clave del Monitor de Box debe tener al menos 4 caracteres.'})
+            if len(clave_limpia) < cls.KIOSK_PASSCODE_MIN_LENGTH:
+                raise ValidationError({
+                    'nueva_clave_box': (
+                        f'La clave del Monitor de Box debe tener al menos '
+                        f'{cls.KIOSK_PASSCODE_MIN_LENGTH} caracteres.'
+                    )
+                })
             config.clave_box_hash = make_password(clave_limpia)
             config.token_version += 1
             config.intentos_fallidos_box = 0
@@ -643,6 +721,21 @@ class MonitorService:
             config.ultima_ip_fallo = ''
             passcode_changed = True
             cambios.append({'campo': 'clave_box', 'nuevo': '***actualizada***'})
+
+        nueva_clave_totem = data.get('nueva_clave_totem')
+        if nueva_clave_totem is not None and str(nueva_clave_totem) != '':
+            clave_totem_limpia = str(nueva_clave_totem).strip()
+            if len(clave_totem_limpia) < cls.KIOSK_PASSCODE_MIN_LENGTH:
+                raise ValidationError({
+                    'nueva_clave_totem': (
+                        f'La clave del Tótem debe tener al menos '
+                        f'{cls.KIOSK_PASSCODE_MIN_LENGTH} caracteres.'
+                    )
+                })
+            config.clave_totem_hash = make_password(clave_totem_limpia)
+            config.token_version_totem += 1
+            totem_passcode_changed = True
+            cambios.append({'campo': 'clave_totem', 'nuevo': '***actualizada***'})
 
         config.actualizado_por = usuario if (usuario and getattr(usuario, 'is_authenticated', False)) else None
         config.save()
@@ -657,7 +750,12 @@ class MonitorService:
                 entidad_tipo='ConfiguracionMonitores',
                 entidad_id='1',
                 cambios=cambios,
-                metadata={'passcode_changed': passcode_changed, 'token_version': config.token_version},
+                metadata={
+                    'passcode_changed': passcode_changed,
+                    'totem_passcode_changed': totem_passcode_changed,
+                    'token_version': config.token_version,
+                    'token_version_totem': config.token_version_totem,
+                },
                 request=request,
             )
         except Exception as err:
@@ -687,6 +785,7 @@ class MonitorService:
             'monitor_box_bloqueado': config.monitor_box_bloqueado,
             'bloqueado': config.monitor_box_bloqueado,
             'token_version': config.token_version,
+            'token_version_totem': config.token_version_totem,
         }
         emitir_evento_ws('sgtp_monitor_publico_live', 'MONITOR_CONFIG_UPDATED', public_cfg_payload)
         emitir_evento_ws('sgtp_monitor_box_live', 'MONITOR_CONFIG_UPDATED', box_cfg_payload)
@@ -798,4 +897,19 @@ class MonitorService:
             )
 
 
-__all__ = ['MonitorService']
+class TotemDeviceToken(BasePermission):
+    """
+    Permiso DRF para dispositivos Tótem autenticados mediante token firmado
+    en la cabecera X-Totem-Token (scope='totem', versionado por token_version_totem).
+    """
+    message = 'Token de dispositivo Tótem ausente, inválido o revocado.'
+
+    def has_permission(self, request, view) -> bool:
+        token = (
+            request.headers.get('X-Totem-Token')
+            or request.META.get('HTTP_X_TOTEM_TOKEN', '')
+        )
+        return MonitorService.validar_token_totem(token)
+
+
+__all__ = ['MonitorService', 'TotemDeviceToken']

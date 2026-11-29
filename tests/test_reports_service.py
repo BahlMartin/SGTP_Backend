@@ -365,20 +365,20 @@ class ReportsServiceTestCase(TestCase):
         self.assertEqual(len(mail.outbox), 0)
 
     def test_disparar_envio_a_tercero_exitoso(self):
-        """Verifica que disparar-envio permita enviar a un correo de tercero escrito manualmente."""
+        """Verifica que disparar-envio permita enviar a un correo en dominio permitido."""
         from rest_framework.test import APIClient
         client = APIClient()
         client.force_authenticate(user=self.secretaria)
 
         res = client.post(
             '/app/reports/disparar-envio/',
-            {'email_destinatario': 'tercero@externo.com'},
+            {'email_destinatario': 'tercero@hospital.local'},
             format='json'
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].to, ['tercero@externo.com'])
-        self.assertIn('tercero@externo.com', res.data.get('mensaje', ''))
+        self.assertEqual(mail.outbox[0].to, ['tercero@hospital.local'])
+        self.assertIn('tercero@hospital.local', res.data.get('mensaje', ''))
 
     def test_disparar_envio_con_email_invalido_retorna_400(self):
         """Verifica que si el email_destinatario no tiene formato válido retorne 400 con EMAIL_INVALIDO."""

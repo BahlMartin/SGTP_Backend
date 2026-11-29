@@ -84,7 +84,11 @@ def notificar_cambio_estado_personal(personal=None, accion: str = 'UPDATED'):
     Notifica en tiempo real a los paneles de Jefatura (sgtp_monitor_operativo)
     y Secretaría (sgtp_reports_live) cualquier cambio de bloqueo, desbloqueo,
     intentos fallidos o estado de una cuenta de personal.
+    Omite usuarios Admin hacia sgtp_reports_live y evita exponer datos sensibles.
     """
+    from app.models.user import RolPersonal
+
+    rol_personal = getattr(personal, 'rol', None)
     payload = {
         'id_personal': getattr(personal, 'id_personal', None),
         'email': getattr(personal, 'email', None),
@@ -93,7 +97,8 @@ def notificar_cambio_estado_personal(personal=None, accion: str = 'UPDATED'):
         'accion': accion,
     }
     emitir_evento_ws('sgtp_monitor_operativo', 'STAFF_UPDATED', payload)
-    emitir_evento_ws('sgtp_reports_live', 'STAFF_UPDATED', payload)
+    if rol_personal != RolPersonal.ADMIN:
+        emitir_evento_ws('sgtp_reports_live', 'STAFF_UPDATED', {'accion': accion})
 
 
 

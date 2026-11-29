@@ -7,6 +7,7 @@ Incorpora:
 3. Desambiguación contextual por co-ocurrencia clínica (CoocurrenciaEstudio).
 4. Sugerencias contextuales de prácticas frecuentemente asociadas.
 """
+import hashlib
 import io
 import json
 import math
@@ -14,16 +15,21 @@ import re
 import time
 import unicodedata
 import logging
+from urllib.parse import urlparse
 from typing import List, Dict, Any, BinaryIO, Set, Tuple, Optional
 import requests
+from datetime import timedelta
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db.models import F
+from django.utils import timezone
 from rapidfuzz import fuzz
 
 from app.models.studies import (
     Estudios,
     EstudioAliasAprendido,
+    ConfirmacionAlias,
     PerfilEstudioPatron,
     CoocurrenciaEstudio,
     RecorteImagenEstudio,
@@ -31,6 +37,7 @@ from app.models.studies import (
     FeedbackComparacionTrazo,
     CalibracionComparadorVisual,
 )
+from app.models.user import RolPersonal
 from app.services.ocr_visual_matcher import VisualMatcherService
 
 logger = logging.getLogger(__name__)
@@ -1436,7 +1443,7 @@ class OCRIntegrationService:
                         scores_cv = VisualMatcherService.buscar_mejores_coincidencias_detallado(
                             query_crop,
                             candidatos_cv,
-                            top_k_stage1=max(120, len(candidatos_cv)),
+                            top_k_stage1=min(len(candidatos_cv), 120),
                             min_hog_stage1=0.15,
                             pesos=pesos_visuales,
                         )
@@ -2193,14 +2200,22 @@ class OCRIntegrationService:
             alternativos = [c for c in candidatos if not c['preseleccionado'] and c['similitud_score'] >= 55.0][:3]
         recomendados = preseleccionados + alternativos
 
-        # Resolver imágenes históricas de Pasos 1/2 contra RecorteImagenEstudio para habilitar votación Bien/Mal
+        # Resolver imágenes históricas de Pasos 1/2 contra RecorteImagenEstudio por imagen_sha256
         if imagenes_secundarias:
+            hashes_sec = [
+                h for h in (cls.calcular_sha256_dataurl(k) for k in imagenes_secundarias.keys())
+                if h
+            ]
             rec_sec_rows = list(
                 RecorteImagenEstudio.objects
-                .filter(es_descarte=False, imagen_muestra__in=list(imagenes_secundarias.keys()))
+                .filter(
+                    es_descarte=False,
+                    estado_revision='APROBADO',
+                    imagen_sha256__in=hashes_sec,
+                )
                 .order_by('-fecha_registro', '-id')
                 .values_list('id', 'firma_visual', 'imagen_muestra', 'votos_positivos', 'votos_negativos')
-            )
+            ) if hashes_sec else []
             por_img_sec: Dict[str, Tuple[int, str, str, int, int]] = {}
             for rec_id, fv, img_val, v_pos, v_neg in rec_sec_rows:
                 img_clean = (img_val or '').strip()
@@ -2427,7 +2442,7 @@ class OCRIntegrationService:
         combo_nombre_detectado = ""
 
         try:
-            patrones_activos = list(PerfilEstudioPatron.objects.filter(activo=True))
+            patrones_activos = list(PerfilEstudioPatron.objects.filter(activo=True, estado_revision='APROBADO'))
         except Exception as e:
             logger.warning("No se pudo consultar PerfilEstudioPatron: %s", e)
             return sugerencias_combo, ids_combo, combo_nombre_detectado
@@ -2478,7 +2493,7 @@ class OCRIntegrationService:
         try:
             alias_registrados = list(
                 EstudioAliasAprendido.objects.filter(
-                    estado_revision__in=['APROBADO_AUTOMATICO', 'REVISADO_JEFA']
+                    estado_revision__in=['APROBADO', 'APROBADO_AUTOMATICO', 'REVISADO_JEFA']
                 ).select_related('estudio')
             )
         except Exception as e:
@@ -2549,6 +2564,7 @@ class OCRIntegrationService:
                 coocurrencias = list(
                     CoocurrenciaEstudio.objects.filter(
                         estudio_a_id__in=list(anclas_set),
+                        estado_revision='APROBADO',
                         indice_afinidad__gte=0.60
                     )
                 )
@@ -2842,6 +2858,7 @@ class OCRIntegrationService:
             candidatos = (
                 CoocurrenciaEstudio.objects.filter(
                     estudio_a_id__in=ids_confirmados,
+                    estado_revision='APROBADO',
                     indice_afinidad__gte=0.70
                 )
                 .exclude(estudio_b_id__in=ids_confirmados)
@@ -2885,6 +2902,52 @@ class OCRIntegrationService:
             limpio = re.sub(r'^```(?:json)?\s*|\s*```$', '', limpio, flags=re.IGNORECASE).strip()
         return limpio
 
+    _VISION_MODEL_RE = re.compile(r'^[a-zA-Z0-9._-]+$')
+    _CIRCUIT_BREAKER_429_KEY = 'sgtp_ocr_ia_circuit_breaker_429'
+    _CIRCUIT_BREAKER_429_TTL = 60
+    _BLOCKED_SERVICE_HOSTS = {'169.254.169.254', 'metadata.google.internal', '0.0.0.0'}
+
+    @staticmethod
+    def vision_ia_habilitada() -> bool:
+        """Indica si el uso de Visión IA externa está habilitado por configuración."""
+        return bool(getattr(settings, 'OCR_VISION_ENABLED', False))
+
+    @classmethod
+    def _validar_nombre_modelo_ia(cls, modelo: str) -> bool:
+        """Valida que el nombre del modelo IA solo contenga caracteres seguros."""
+        return bool(isinstance(modelo, str) and cls._VISION_MODEL_RE.fullmatch(modelo.strip()))
+
+    @classmethod
+    def _validar_url_servicio_ia(cls, raw_url: str, nombre_setting: str) -> str:
+        """Valida que una URL de servicio OCR/IA use http/https y no apunte a destinos prohibidos."""
+        url = str(raw_url or '').strip()
+        if not url:
+            raise ValidationError(f"{nombre_setting} no está configurada.")
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname:
+            raise ValidationError(f"{nombre_setting} debe tener esquema http o https y un host válido.")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValidationError(f"{nombre_setting} no debe incluir credenciales en la URL.")
+        host = parsed.hostname.lower()
+        if host in cls._BLOCKED_SERVICE_HOSTS:
+            raise ValidationError(f"{nombre_setting} apunta a un destino bloqueado.")
+        allowed_hosts = [
+            str(h).strip().lower()
+            for h in (getattr(settings, 'OCR_SERVICE_ALLOWED_HOSTS', []) or [])
+            if str(h).strip()
+        ]
+        if allowed_hosts and host not in allowed_hosts:
+            raise ValidationError(f"{nombre_setting} no pertenece a los hosts permitidos.")
+        return url
+
+    @staticmethod
+    def calcular_sha256_dataurl(data_url: str) -> str:
+        """Calcula el digest SHA-256 hexadecimal de un DataURL saneado."""
+        limpio = str(data_url or '').strip()
+        if not limpio:
+            return ''
+        return hashlib.sha256(limpio.encode('utf-8')).hexdigest()
+
     @classmethod
     def _resolver_modelos_gemini(cls) -> List[str]:
         """
@@ -2906,9 +2969,14 @@ class OCRIntegrationService:
         dedup: List[str] = []
         seen: Set[str] = set()
         for modelo in modelos_raw:
+            if not cls._validar_nombre_modelo_ia(modelo):
+                logger.warning("Modelo IA descartado por formato inválido en OCR_VISION_MODEL.")
+                continue
             if modelo not in seen:
                 seen.add(modelo)
                 dedup.append(modelo)
+        if not dedup:
+            raise ValidationError("OCR_VISION_MODEL no contiene ningún nombre de modelo válido.")
         return dedup
 
     @classmethod
@@ -2941,6 +3009,14 @@ class OCRIntegrationService:
         con reintento ante HTTP 503 y cascada configurable de modelos ante fallos recuperables.
         Retorna (raw_content, error_ia, modelo_usado).
         """
+        if not cls.vision_ia_habilitada():
+            msg = 'La asistencia de Visión IA está deshabilitada por configuración (OCR_VISION_ENABLED=False).'
+            return '', msg, cls._resolver_modelo_gemini()
+
+        if cache.get(cls._CIRCUIT_BREAKER_429_KEY):
+            msg = 'Servicio de Visión IA temporalmente pausado por límite de cuota (circuit breaker 429).'
+            return '', msg, cls._resolver_modelo_gemini()
+
         modelos = cls._resolver_modelos_gemini()
         api_key = str(getattr(settings, 'OCR_VISION_API_KEY', '') or '').strip()
         timeout = float(getattr(settings, 'OCR_VISION_TIMEOUT_SECONDS', 20.0) or 20.0)
@@ -2970,12 +3046,14 @@ class OCRIntegrationService:
 
         ultimo_error = ''
         ultimo_modelo = modelos[0]
+        modelos_429 = 0
 
         for modelo in modelos:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+            headers = {'x-goog-api-key': api_key}
             for attempt in range(2):
                 try:
-                    resp = requests.post(url, json=payload_gemini, timeout=timeout)
+                    resp = requests.post(url, headers=headers, json=payload_gemini, timeout=timeout)
                     if resp.status_code in (401, 403):
                         msg = (
                             f"Gemini ({modelo}) rechazó las credenciales API "
@@ -3002,6 +3080,7 @@ class OCRIntegrationService:
                         )
                         logger.warning(msg)
                         ultimo_error, ultimo_modelo = msg, modelo
+                        modelos_429 += 1
                         break
                     if resp.status_code == 404:
                         msg = f"El modelo configurado '{modelo}' no está disponible en Gemini (HTTP 404)."
@@ -3025,20 +3104,23 @@ class OCRIntegrationService:
                     return raw_content, '', modelo
                 except requests.exceptions.Timeout as exc:
                     msg = f"Tiempo de espera agotado al consultar Gemini ({modelo}). Reintentá nuevamente."
-                    logger.warning("%s Detalle: %s", msg, exc)
+                    logger.warning("%s (excepción: %s)", msg, type(exc).__name__)
                     ultimo_error, ultimo_modelo = msg, modelo
                     break
                 except requests.exceptions.RequestException as exc:
                     status_code = getattr(getattr(exc, 'response', None), 'status_code', None)
                     msg = f"No se pudo conectar con Gemini ({modelo}) (HTTP {status_code or 'error de red'})."
-                    logger.warning("%s Detalle: %s", msg, exc)
+                    logger.warning("%s (excepción: %s)", msg, type(exc).__name__)
                     ultimo_error, ultimo_modelo = msg, modelo
                     break
                 except (ValueError, KeyError, TypeError) as exc:
                     msg = f"Gemini ({modelo}) devolvió una respuesta con formato inválido."
-                    logger.warning("%s Detalle: %s", msg, exc)
+                    logger.warning("%s (excepción: %s)", msg, type(exc).__name__)
                     ultimo_error, ultimo_modelo = msg, modelo
                     break
+
+        if modelos and modelos_429 == len(modelos):
+            cache.set(cls._CIRCUIT_BREAKER_429_KEY, 1, timeout=cls._CIRCUIT_BREAKER_429_TTL)
 
         if len(modelos) > 1 and ultimo_error and 'Modelos intentados:' not in ultimo_error:
             ultimo_error = f"{ultimo_error} (Modelos intentados: {', '.join(modelos)})"
@@ -3095,7 +3177,7 @@ class OCRIntegrationService:
         manuscritos cursivos cuando la memoria local y PaddleOCR no alcanzan certeza suficiente.
         Para Gemini usa gemini-3.1-flash-lite por defecto con reintento ante 503 y cascada configurable.
         """
-        if not recortes_dudosos:
+        if not recortes_dudosos or not cls.vision_ia_habilitada():
             return {}
 
         provider = str(getattr(settings, 'OCR_VISION_PROVIDER', 'gemini') or 'gemini').strip().lower()
@@ -3143,7 +3225,7 @@ class OCRIntegrationService:
                 salida = cls._parsear_respuesta_vision_ia(raw_content, bloques_validos)
                 return salida if salida is not None else {}
             except (ValueError, KeyError, TypeError) as exc:
-                logger.warning("Respuesta JSON inválida en Gemini '%s': %s", model_setting, exc)
+                logger.warning("Respuesta JSON inválida en Gemini '%s' (%s).", model_setting, type(exc).__name__)
                 return {}
 
         model = model_setting
@@ -3179,9 +3261,10 @@ class OCRIntegrationService:
                     raw_content = str((choices[0].get('message') or {}).get('content') or '')
 
             elif provider == 'ollama':
+                ollama_url_validada = cls._validar_url_servicio_ia(ollama_url, 'OCR_VISION_OLLAMA_URL')
                 etiquetas = ', '.join([f"imagen {pos + 1} -> indice {b[0]} (OCR '{b[1]}')" for pos, b in enumerate(bloques_validos)])
                 resp = requests.post(
-                    f"{ollama_url.rstrip('/')}/api/generate",
+                    f"{ollama_url_validada.rstrip('/')}/api/generate",
                     json={
                         'model': model,
                         'prompt': f"{prompt} Correspondencia de imágenes: {etiquetas}.",
@@ -3199,7 +3282,7 @@ class OCRIntegrationService:
             salida = cls._parsear_respuesta_vision_ia(raw_content, bloques_validos)
             return salida if salida is not None else {}
         except Exception as exc:
-            logger.warning("Asistente de Visión IA (%s) no pudo transcribir bloques dudosos: %s", provider, exc)
+            logger.warning("Asistente de Visión IA (%s) no pudo transcribir bloques dudosos (%s).", provider, type(exc).__name__)
             return {}
 
     @classmethod
@@ -3221,7 +3304,7 @@ class OCRIntegrationService:
     ]:
         """Carga baterías, descartes, alias, estudios, índice de recortes, negativos, pesos y grafo clínico."""
         try:
-            patrones_activos = list(PerfilEstudioPatron.objects.filter(activo=True))
+            patrones_activos = list(PerfilEstudioPatron.objects.filter(activo=True, estado_revision='APROBADO'))
         except Exception as e:
             logger.warning("No se pudo consultar PerfilEstudioPatron: %s", e)
             patrones_activos = []
@@ -3240,7 +3323,7 @@ class OCRIntegrationService:
                         textos_descartados_globales.add(patron_norm)
                     else:
                         pares_descartados.add((patron_norm, alias.estudio_id))
-                elif alias.estado_revision in ('APROBADO_AUTOMATICO', 'REVISADO_JEFA') and alias.estudio and alias.estudio.activo:
+                elif alias.estado_revision in ('APROBADO', 'APROBADO_AUTOMATICO', 'REVISADO_JEFA') and alias.estudio and alias.estudio.activo:
                     alias_activos.append(alias)
         except Exception as e:
             logger.warning("No se pudo consultar EstudioAliasAprendido: %s", e)
@@ -3252,12 +3335,12 @@ class OCRIntegrationService:
         descartes_preparados: List[Tuple[int, Any]] = []
         try:
             recortes_raw = list(
-                RecorteImagenEstudio.objects.filter(es_descarte=False)
+                RecorteImagenEstudio.objects.filter(es_descarte=False, estado_revision='APROBADO')
                 .order_by('-fecha_registro', '-id')
                 .values_list('id', 'firma_visual', 'texto_detectado', 'votos_positivos', 'votos_negativos')
             )
             descartes_raw = list(
-                RecorteImagenEstudio.objects.filter(es_descarte=True)
+                RecorteImagenEstudio.objects.filter(es_descarte=True, estado_revision='APROBADO')
                 .order_by('-fecha_registro', '-id')
                 .values_list('id', 'firma_visual')
             )
@@ -3400,7 +3483,9 @@ class OCRIntegrationService:
                             vecinos.add(b_id)
         cooc_veces: Dict[int, Dict[int, int]] = {}
         try:
-            for a_id, b_id, veces_j, aff in CoocurrenciaEstudio.objects.values_list(
+            for a_id, b_id, veces_j, aff in CoocurrenciaEstudio.objects.filter(
+                estado_revision='APROBADO'
+            ).values_list(
                 'estudio_a_id', 'estudio_b_id', 'veces_juntos', 'indice_afinidad'
             ):
                 vj_int = int(veces_j or 0)
@@ -3438,7 +3523,7 @@ class OCRIntegrationService:
         Interpreta bajo demanda de Admisión un lote de recortes manuscritos explícitamente marcados,
         garantizando que nunca se envíe la receta completa ni renglones con datos filiatorios (PHI).
         """
-        if not recortes:
+        if not recortes or not cls.vision_ia_habilitada():
             return []
 
         if umbral_similitud is None:
@@ -3551,6 +3636,15 @@ class OCRIntegrationService:
         usando gemini-3.1-flash-lite como modelo primario con reintento ante HTTP 503 y cascada configurable.
         """
         modelo_unico = cls._resolver_modelo_gemini()
+        if not cls.vision_ia_habilitada():
+            return {
+                'resultados': [],
+                'renglones_nuevos': [],
+                'diagnostico_detectado': '',
+                'notas_muestra': '',
+                'modelo_usado': modelo_unico,
+                'error_ia': 'La asistencia de Visión IA está deshabilitada por configuración (OCR_VISION_ENABLED=False).',
+            }
         mime_type, b64_data = cls._extraer_mime_y_base64(imagen_contextual)
         if not mime_type or not b64_data:
             return {
@@ -4051,40 +4145,72 @@ class OCRIntegrationService:
         resultado['imagenes_recortes'] = imagenes_recortes
         return resultado
 
+    @staticmethod
+    def _es_admin_user(usuario: Optional[Any]) -> bool:
+        """Retorna True únicamente si el usuario tiene rol Admin activo."""
+        if not usuario:
+            return False
+        return getattr(usuario, 'rol', None) == RolPersonal.ADMIN
+
     @classmethod
     def _upsert_alias_aprendido(
         cls,
         texto_norm: str,
         estudio: Estudios,
-        imagen_muestra: str = ''
+        imagen_muestra: str = '',
+        usuario: Optional[Any] = None,
     ) -> bool:
-        """Crea o refuerza un alias aprendido en EstudioAliasAprendido, guardando el recorte más reciente."""
+        """Crea o refuerza un alias aprendido en EstudioAliasAprendido con moderación Q3."""
         if len(texto_norm) < 2 or texto_norm in STOPWORDS_MEDICAS:
             return False
 
-        EstudioAliasAprendido.objects.filter(
-            texto_patron=texto_norm,
-            estudio__isnull=True,
-            estado_revision='DESCARTADO'
-        ).delete()
+        is_admin = cls._es_admin_user(usuario)
+        if is_admin:
+            EstudioAliasAprendido.objects.filter(
+                texto_patron=texto_norm,
+                estudio__isnull=True,
+                estado_revision='DESCARTADO'
+            ).delete()
 
+        estado_inicial = 'APROBADO' if is_admin else 'PENDIENTE'
         alias_obj, created = EstudioAliasAprendido.objects.get_or_create(
             texto_patron=texto_norm,
             estudio=estudio,
             defaults={
                 'confianza_score': 100.0,
                 'veces_confirmado': 1,
-                'estado_revision': 'APROBADO_AUTOMATICO',
-                'imagen_muestra': imagen_muestra
+                'estado_revision': estado_inicial,
+                'creado_por': usuario if getattr(usuario, 'pk', None) else None,
+                'imagen_muestra': imagen_muestra,
             }
         )
-        if not created:
+        if created:
+            if getattr(usuario, 'pk', None):
+                ConfirmacionAlias.objects.get_or_create(alias=alias_obj, usuario=usuario)
+            return True
+
+        # Registro existente
+        if alias_obj.estado_revision in ('APROBADO', 'APROBADO_AUTOMATICO', 'REVISADO_JEFA'):
+            incrementar = True
+            if getattr(usuario, 'pk', None):
+                _, conf_created = ConfirmacionAlias.objects.get_or_create(
+                    alias=alias_obj,
+                    usuario=usuario,
+                )
+                incrementar = conf_created
+            if incrementar:
+                alias_obj.veces_confirmado += 1
+                alias_obj.confianza_score = 100.0
+                update_fields = ['veces_confirmado', 'confianza_score', 'fecha_ultima_confirmacion']
+                if imagen_muestra and is_admin:
+                    alias_obj.imagen_muestra = imagen_muestra
+                    update_fields.append('imagen_muestra')
+                alias_obj.save(update_fields=update_fields)
+        elif alias_obj.estado_revision == 'DESCARTADO' and is_admin:
+            alias_obj.estado_revision = 'APROBADO'
             alias_obj.veces_confirmado += 1
             alias_obj.confianza_score = 100.0
-            update_fields = ['veces_confirmado', 'confianza_score', 'fecha_ultima_confirmacion']
-            if alias_obj.estado_revision == 'DESCARTADO':
-                alias_obj.estado_revision = 'APROBADO_AUTOMATICO'
-                update_fields.append('estado_revision')
+            update_fields = ['estado_revision', 'veces_confirmado', 'confianza_score', 'fecha_ultima_confirmacion']
             if imagen_muestra:
                 alias_obj.imagen_muestra = imagen_muestra
                 update_fields.append('imagen_muestra')
@@ -4096,7 +4222,8 @@ class OCRIntegrationService:
         cls,
         raw_texto: str,
         estudios_ordenados: List[Estudios],
-        imagen_muestra: str = ''
+        imagen_muestra: str = '',
+        usuario: Optional[Any] = None,
     ) -> int:
         """Si un renglón multi-estudio tiene tantos sub-segmentos como estudios, asocia cada sub-segmento al estudio más afín."""
         sub_segmentos = cls._dividir_subsegmentos(raw_texto)
@@ -4121,7 +4248,7 @@ class OCRIntegrationService:
             segs_usados.add(s_idx)
             ests_usados.add(e_idx)
             seg_norm = normalizar_texto_clinico(sub_segmentos[s_idx])
-            if cls._upsert_alias_aprendido(seg_norm, estudios_ordenados[e_idx], imagen_muestra):
+            if cls._upsert_alias_aprendido(seg_norm, estudios_ordenados[e_idx], imagen_muestra, usuario=usuario):
                 total += 1
 
         return total
@@ -4137,11 +4264,24 @@ class OCRIntegrationService:
             return None
         return f if math.isfinite(f) else None
 
+    _RECALIBRACION_COOLDOWN_KEY = 'sgtp_ocr_recalibracion_cooldown'
+    _RECALIBRACION_COOLDOWN_TTL = 60
+    _RECALIBRACION_MAX_HIDRATACION = 20
+    _RECALIBRACION_MAX_DELTA = 0.08
+
     @classmethod
-    def _recalibrar_pesos_visuales(cls, delta_pos: int = 0, delta_neg: int = 0) -> bool:
+    def _recalibrar_pesos_visuales(
+        cls,
+        delta_pos: int = 0,
+        delta_neg: int = 0,
+        forzar: bool = False,
+    ) -> bool:
         """
         Actualiza el singleton CalibracionComparadorVisual y recalibra de forma acotada
-        los pesos del comparador OpenCV cuando hay suficientes evaluaciones Bien y Mal.
+        los pesos del comparador OpenCV en 2 pasos (sin depender de Celery):
+        1. Lee métricas numéricas livianas sin hidratar imágenes Base64.
+        2. Hidrata como máximo 20 imágenes faltantes, valida cooldown, umbral de
+           múltiples usuarios distintos y delta máximo por ejecución.
         """
         singleton = CalibracionComparadorVisual.objects.order_by('id').first()
         if singleton is None:
@@ -4156,6 +4296,11 @@ class OCRIntegrationService:
             int(singleton.total_votos_negativos or 0) + max(0, int(delta_neg or 0)),
         )
 
+        if not forzar and cache.get(cls._RECALIBRACION_COOLDOWN_KEY):
+            singleton.save()
+            return False
+
+        # Paso 1: métricas numéricas únicamente (sin cargar Base64 cifrados)
         raw_rows = list(
             FeedbackComparacionTrazo.objects
             .order_by('-fecha_registro', '-id')
@@ -4166,33 +4311,64 @@ class OCRIntegrationService:
                 'chamfer_sim',
                 'min_zone_chamfer',
                 'ncc_sim',
+                'creado_por_id',
+                'recorte_historico_id',
+            )[:500]
+        )
+
+        faltantes_ids: List[int] = []
+        for r in raw_rows:
+            if None in (
+                cls._to_finite_float(r.get('hog_cos')),
+                cls._to_finite_float(r.get('chamfer_sim')),
+                cls._to_finite_float(r.get('min_zone_chamfer')),
+                cls._to_finite_float(r.get('ncc_sim')),
+            ):
+                faltantes_ids.append(r['id'])
+                if len(faltantes_ids) >= cls._RECALIBRACION_MAX_HIDRATACION:
+                    break
+
+        # Paso 2: hidratación acotada (máximo 20 imágenes faltantes)
+        faltantes_imgs: Dict[int, Dict[str, Any]] = {}
+        if faltantes_ids and VisualMatcherService.is_available():
+            for fb in FeedbackComparacionTrazo.objects.filter(id__in=faltantes_ids).values(
+                'id',
                 'imagen_consulta',
                 'recorte_historico_id',
                 'recorte_historico__firma_visual',
                 'recorte_historico__imagen_muestra',
-            )[:500]
-        )
+            ):
+                faltantes_imgs[fb['id']] = fb
+
         rows: List[Dict[str, Any]] = []
+        usuarios_distintos: Set[int] = set()
+        hay_usuario_registrado = False
         for r in raw_rows:
+            uid = r.get('creado_por_id')
+            if uid is not None:
+                hay_usuario_registrado = True
+                usuarios_distintos.add(uid)
             hog_v = cls._to_finite_float(r.get('hog_cos'))
             cham_v = cls._to_finite_float(r.get('chamfer_sim'))
             zone_v = cls._to_finite_float(r.get('min_zone_chamfer'))
             ncc_v = cls._to_finite_float(r.get('ncc_sim'))
             if None in (hog_v, cham_v, zone_v, ncc_v):
-                img_q = r.get('imagen_consulta') or ''
-                img_h = r.get('recorte_historico__imagen_muestra') or ''
-                if img_q and img_h and VisualMatcherService.is_available():
-                    qa = VisualMatcherService.preparar_recorte(img_q)
-                    qb = VisualMatcherService.obtener_o_preparar(
-                        ('recorte', r.get('recorte_historico_id'), r.get('recorte_historico__firma_visual') or ''),
-                        img_h,
-                    )
-                    _, m_recomp = VisualMatcherService.comparar_preparados_detallado(qa, qb)
-                    if m_recomp and all(k in m_recomp for k in ('hog_cos', 'chamfer_sim', 'min_zone_chamfer', 'ncc_sim')):
-                        hog_v = float(m_recomp['hog_cos'])
-                        cham_v = float(m_recomp['chamfer_sim'])
-                        zone_v = float(m_recomp['min_zone_chamfer'])
-                        ncc_v = float(m_recomp['ncc_sim'])
+                fb_extra = faltantes_imgs.get(r['id'])
+                if fb_extra:
+                    img_q = fb_extra.get('imagen_consulta') or ''
+                    img_h = fb_extra.get('recorte_historico__imagen_muestra') or ''
+                    if img_q and img_h and VisualMatcherService.is_available():
+                        qa = VisualMatcherService.preparar_recorte(img_q)
+                        qb = VisualMatcherService.obtener_o_preparar(
+                            ('recorte', fb_extra.get('recorte_historico_id'), fb_extra.get('recorte_historico__firma_visual') or ''),
+                            img_h,
+                        )
+                        _, m_recomp = VisualMatcherService.comparar_preparados_detallado(qa, qb)
+                        if m_recomp and all(k in m_recomp for k in ('hog_cos', 'chamfer_sim', 'min_zone_chamfer', 'ncc_sim')):
+                            hog_v = float(m_recomp['hog_cos'])
+                            cham_v = float(m_recomp['chamfer_sim'])
+                            zone_v = float(m_recomp['min_zone_chamfer'])
+                            ncc_v = float(m_recomp['ncc_sim'])
             if None not in (hog_v, cham_v, zone_v, ncc_v):
                 rows.append({
                     'es_correcto': bool(r['es_correcto']),
@@ -4204,8 +4380,9 @@ class OCRIntegrationService:
         pos_rows = [r for r in rows if r['es_correcto']]
         neg_rows = [r for r in rows if not r['es_correcto']]
 
+        umbral_usuarios_ok = (not hay_usuario_registrado) or (len(usuarios_distintos) >= 2)
         pesos_calibrados = False
-        if len(pos_rows) >= 4 and len(neg_rows) >= 4 and (len(pos_rows) + len(neg_rows)) >= 12:
+        if umbral_usuarios_ok and len(pos_rows) >= 4 and len(neg_rows) >= 4 and (len(pos_rows) + len(neg_rows)) >= 12:
             metric_map = (
                 ('hog', 'hog_cos'),
                 ('chamfer', 'chamfer_sim'),
@@ -4223,16 +4400,24 @@ class OCRIntegrationService:
             emp = {k: raw_signal[k] / total_sig for k in raw_signal}
             n_total = len(pos_rows) + len(neg_rows)
             alpha = min(0.70, n_total / float(n_total + 25.0))
-            blended = {
-                k: (1.0 - alpha) * VisualMatcherService.DEFAULT_WEIGHTS[k] + alpha * emp[k]
-                for k in VisualMatcherService.DEFAULT_WEIGHTS
+            actuales = {
+                'hog': float(singleton.peso_hog),
+                'chamfer': float(singleton.peso_chamfer),
+                'zonas': float(singleton.peso_zonas),
+                'ncc': float(singleton.peso_ncc),
             }
+            blended = {}
+            for k in VisualMatcherService.DEFAULT_WEIGHTS:
+                target_w = (1.0 - alpha) * VisualMatcherService.DEFAULT_WEIGHTS[k] + alpha * emp[k]
+                delta = max(-cls._RECALIBRACION_MAX_DELTA, min(cls._RECALIBRACION_MAX_DELTA, target_w - actuales[k]))
+                blended[k] = actuales[k] + delta
             nuevos_pesos = VisualMatcherService.normalizar_pesos(blended)
             singleton.peso_hog = nuevos_pesos['hog']
             singleton.peso_chamfer = nuevos_pesos['chamfer']
             singleton.peso_zonas = nuevos_pesos['zonas']
             singleton.peso_ncc = nuevos_pesos['ncc']
             pesos_calibrados = True
+            cache.set(cls._RECALIBRACION_COOLDOWN_KEY, 1, timeout=cls._RECALIBRACION_COOLDOWN_TTL)
 
         singleton.save()
         return pesos_calibrados
@@ -4247,17 +4432,14 @@ class OCRIntegrationService:
         lineas_descartadas: List[str] = None,
         recortes_descartados: List[Dict[str, Any]] = None,
         evaluaciones_trazos: List[Dict[str, Any]] = None,
+        usuario: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        Ingesta asíncrona de aprendizaje activo:
-        1. Procesa renglones confirmados con su imagen recortada:
-           - Guarda siempre cada recorte en RecorteImagenEstudio vinculado por RecorteEstudio (M2M) a los 1..N estudios.
-           - 1 estudio -> crea/refuerza EstudioAliasAprendido.
-           - >=2 estudios -> crea/refuerza PerfilEstudioPatron y asocia sub-segmentos / alias.
-        2. Marca renglones y recortes visuales descartados como ruido ('DESCARTADO' / es_descarte=True).
-        3. Mantiene compatibilidad con asociaciones_directas y lineas_origen.
-        4. Actualiza la matriz de CoocurrenciaEstudio para todos los IDs confirmados del ticket.
-        5. Registra evaluaciones Bien/Mal sobre trazos históricos y recalibra pesos visuales si corresponde.
+        Ingesta de aprendizaje activo con moderación Q3 exclusiva de Admin:
+        - Si el actor es Admin, los nuevos registros quedan APROBADO (o DESCARTADO).
+        - Si el actor es Admision/Jefa/None, los nuevos registros quedan PENDIENTE hasta
+          aprobación explícita de un Admin (salvo incremento de frecuencia sobre registros aprobados).
+        - Nunca modifica estudios_ids ni disparadores de PerfilEstudioPatron(es_oficial=True).
         """
         lineas_origen = lineas_origen or []
         asociaciones_directas = asociaciones_directas or []
@@ -4265,6 +4447,10 @@ class OCRIntegrationService:
         lineas_descartadas = lineas_descartadas or []
         recortes_descartados = recortes_descartados or []
         evaluaciones_trazos = evaluaciones_trazos or []
+
+        is_admin = cls._es_admin_user(usuario)
+        estado_nuevo = 'APROBADO' if is_admin else 'PENDIENTE'
+        creador_ref = usuario if getattr(usuario, 'pk', None) else None
 
         todos_ids_set: Set[int] = {
             int(i) for i in (estudios_confirmados_ids or []) if str(i).isdigit()
@@ -4277,7 +4463,7 @@ class OCRIntegrationService:
         estudios_activos_map = {
             e.id: e for e in Estudios.objects.filter(id__in=list(todos_ids_set), activo=True)
         }
-        estudios_confirmados_ids_validos = sorted(estudios_activos_map.keys())
+        estudios_confirmados_ids_validos = sorted(estudios_activos_map.keys())[:40]
 
         total_alias_actualizados = 0
         total_baterias_actualizadas = 0
@@ -4314,15 +4500,19 @@ class OCRIntegrationService:
             if not est_ids_renglon:
                 continue
 
-            # Insertar siempre el recorte visual vinculado por M2M a los 1..N estudios seleccionados
+            # Insertar recorte visual vinculado por M2M con imagen_sha256 y estado_revision Q3
             if imagen_str:
-                lote_key = (imagen_str, tuple(sorted(est_ids_renglon)))
+                sha_img = cls.calcular_sha256_dataurl(imagen_str)
+                lote_key = (sha_img or imagen_str, tuple(sorted(est_ids_renglon)))
                 if lote_key not in recortes_guardados_lote:
                     recortes_guardados_lote.add(lote_key)
                     nuevo_recorte = RecorteImagenEstudio.objects.create(
                         firma_visual=vhash_item or '',
                         texto_detectado=str(raw_t or '')[:255],
-                        imagen_muestra=imagen_str
+                        imagen_muestra=imagen_str,
+                        imagen_sha256=sha_img,
+                        estado_revision=estado_nuevo,
+                        creado_por=creador_ref,
                     )
                     RecorteEstudio.objects.bulk_create([
                         RecorteEstudio(recorte=nuevo_recorte, estudio=estudios_activos_map[eid])
@@ -4334,14 +4524,20 @@ class OCRIntegrationService:
                 continue
 
             if len(est_ids_renglon) == 1:
-                if cls._upsert_alias_aprendido(texto_norm, estudios_activos_map[est_ids_renglon[0]], imagen_str):
+                if cls._upsert_alias_aprendido(
+                    texto_norm,
+                    estudios_activos_map[est_ids_renglon[0]],
+                    imagen_str,
+                    usuario=creador_ref,
+                ):
                     total_alias_actualizados += 1
             else:
-                EstudioAliasAprendido.objects.filter(
-                    texto_patron=texto_norm,
-                    estudio__isnull=True,
-                    estado_revision='DESCARTADO'
-                ).delete()
+                if is_admin:
+                    EstudioAliasAprendido.objects.filter(
+                        texto_patron=texto_norm,
+                        estudio__isnull=True,
+                        estado_revision='DESCARTADO'
+                    ).delete()
 
                 patron_existente = None
                 for p in patrones_activos:
@@ -4352,15 +4548,17 @@ class OCRIntegrationService:
 
                 if patron_existente:
                     patron_existente.frecuencia_uso += 1
-                    patron_existente.estudios_ids = sorted(list(set((patron_existente.estudios_ids or []) + est_ids_renglon)))
-                    disps = list(patron_existente.disparadores or [])
-                    if texto_norm not in [normalizar_texto_clinico(d) for d in disps]:
-                        disps.append(texto_norm)
-                        patron_existente.disparadores = disps
-                    update_fields = ['frecuencia_uso', 'estudios_ids', 'disparadores', 'fecha_actualizacion']
-                    if imagen_str:
-                        patron_existente.imagen_muestra = imagen_str
-                        update_fields.append('imagen_muestra')
+                    update_fields = ['frecuencia_uso', 'fecha_actualizacion']
+                    if not patron_existente.es_oficial and is_admin:
+                        patron_existente.estudios_ids = sorted(list(set((patron_existente.estudios_ids or []) + est_ids_renglon)))
+                        disps = list(patron_existente.disparadores or [])
+                        if texto_norm not in [normalizar_texto_clinico(d) for d in disps]:
+                            disps.append(texto_norm)
+                            patron_existente.disparadores = disps
+                        update_fields.extend(['estudios_ids', 'disparadores'])
+                        if imagen_str:
+                            patron_existente.imagen_muestra = imagen_str
+                            update_fields.append('imagen_muestra')
                     patron_existente.save(update_fields=update_fields)
                 else:
                     nombre_combo = (
@@ -4375,21 +4573,25 @@ class OCRIntegrationService:
                             'estudios_ids': sorted(est_ids_renglon),
                             'frecuencia_uso': 1,
                             'activo': True,
+                            'estado_revision': estado_nuevo,
+                            'creado_por': creador_ref,
                             'imagen_muestra': imagen_str
                         }
                     )
                     if not created:
                         patron_nuevo.frecuencia_uso += 1
-                        patron_nuevo.estudios_ids = sorted(list(set((patron_nuevo.estudios_ids or []) + est_ids_renglon)))
-                        disps = list(patron_nuevo.disparadores or [])
-                        if texto_norm not in [normalizar_texto_clinico(d) for d in disps]:
-                            disps.append(texto_norm)
-                            patron_nuevo.disparadores = disps
-                        patron_nuevo.activo = True
-                        update_fields = ['frecuencia_uso', 'estudios_ids', 'disparadores', 'activo', 'fecha_actualizacion']
-                        if imagen_str:
-                            patron_nuevo.imagen_muestra = imagen_str
-                            update_fields.append('imagen_muestra')
+                        update_fields = ['frecuencia_uso', 'fecha_actualizacion']
+                        if not patron_nuevo.es_oficial and is_admin:
+                            patron_nuevo.estudios_ids = sorted(list(set((patron_nuevo.estudios_ids or []) + est_ids_renglon)))
+                            disps = list(patron_nuevo.disparadores or [])
+                            if texto_norm not in [normalizar_texto_clinico(d) for d in disps]:
+                                disps.append(texto_norm)
+                                patron_nuevo.disparadores = disps
+                            patron_nuevo.activo = True
+                            update_fields.extend(['estudios_ids', 'disparadores', 'activo'])
+                            if imagen_str:
+                                patron_nuevo.imagen_muestra = imagen_str
+                                update_fields.append('imagen_muestra')
                         patron_nuevo.save(update_fields=update_fields)
                     patrones_activos.append(patron_nuevo)
 
@@ -4397,31 +4599,39 @@ class OCRIntegrationService:
                 if not es_manuscrito_sin_texto:
                     if len(cls._dividir_subsegmentos(raw_t)) <= 1:
                         for eid in est_ids_renglon:
-                            if cls._upsert_alias_aprendido(texto_norm, estudios_activos_map[eid], imagen_str):
+                            if cls._upsert_alias_aprendido(
+                                texto_norm,
+                                estudios_activos_map[eid],
+                                imagen_str,
+                                usuario=creador_ref,
+                            ):
                                 total_alias_actualizados += 1
                     total_alias_actualizados += cls._asociar_subsegmentos_con_estudios(
                         raw_texto=raw_t,
                         estudios_ordenados=[estudios_activos_map[eid] for eid in est_ids_renglon],
-                        imagen_muestra=imagen_str
+                        imagen_muestra=imagen_str,
+                        usuario=creador_ref,
                     )
 
-        # 2. Registrar líneas descartadas como ruido aprendido (nunca descartar el placeholder genérico)
+        # 2. Registrar líneas descartadas como ruido aprendido (solo Admin activa DESCARTADO inmediato; resto PENDIENTE)
         for linea_desc in lineas_descartadas:
             texto_norm = normalizar_texto_clinico(linea_desc)
             if len(texto_norm) < 2 or texto_norm == 'manuscrito a revisar':
                 continue
 
-            EstudioAliasAprendido.objects.filter(
-                texto_patron=texto_norm,
-                estudio__isnull=False
-            ).exclude(estado_revision='REVISADO_JEFA').update(estado_revision='DESCARTADO')
+            estado_descarte = 'DESCARTADO' if is_admin else 'PENDIENTE'
+            if is_admin:
+                EstudioAliasAprendido.objects.filter(
+                    texto_patron=texto_norm,
+                    estudio__isnull=False
+                ).exclude(estado_revision='REVISADO_JEFA').update(estado_revision='DESCARTADO')
 
             centinela = EstudioAliasAprendido.objects.filter(
                 texto_patron=texto_norm,
                 estudio__isnull=True
             ).first()
             if centinela:
-                if centinela.estado_revision != 'DESCARTADO':
+                if is_admin and centinela.estado_revision != 'DESCARTADO':
                     centinela.estado_revision = 'DESCARTADO'
                     centinela.confianza_score = 0.0
                     centinela.save(update_fields=['estado_revision', 'confianza_score', 'fecha_ultima_confirmacion'])
@@ -4429,13 +4639,14 @@ class OCRIntegrationService:
                 EstudioAliasAprendido.objects.create(
                     texto_patron=texto_norm,
                     estudio=None,
-                    estado_revision='DESCARTADO',
+                    estado_revision=estado_descarte,
+                    creado_por=creador_ref,
                     confianza_score=0.0,
                     veces_confirmado=1
                 )
             total_descartados += 1
 
-        # 2b. Guardar imágenes descartadas (es_descarte=True) para bloquear ruido visual (firmas, sellos, datos filiatorios)
+        # 2b. Guardar imágenes descartadas (es_descarte=True) con estado_revision Q3
         descartes_visuales_vistos: Set[str] = set()
         for item_desc in recortes_descartados:
             if not isinstance(item_desc, dict):
@@ -4450,6 +4661,9 @@ class OCRIntegrationService:
                 firma_visual=vhash_desc or '',
                 texto_detectado=str(raw_desc or '')[:255],
                 imagen_muestra=imagen_desc,
+                imagen_sha256=cls.calcular_sha256_dataurl(imagen_desc),
+                estado_revision=estado_nuevo,
+                creado_por=creador_ref,
                 es_descarte=True
             )
             total_descartados += 1
@@ -4464,7 +4678,7 @@ class OCRIntegrationService:
             texto_norm = normalizar_texto_clinico(raw_t)
             try:
                 estudio = Estudios.objects.get(id=est_id, activo=True)
-                if cls._upsert_alias_aprendido(texto_norm, estudio, ''):
+                if cls._upsert_alias_aprendido(texto_norm, estudio, '', usuario=creador_ref):
                     total_alias_actualizados += 1
             except Estudios.DoesNotExist:
                 continue
@@ -4481,17 +4695,22 @@ class OCRIntegrationService:
                         defaults={
                             'disparadores': [linea_norm],
                             'estudios_ids': estudios_confirmados_ids_validos,
-                            'frecuencia_uso': 1
+                            'frecuencia_uso': 1,
+                            'estado_revision': estado_nuevo,
+                            'creado_por': creador_ref,
                         }
                     )
                     if not created:
                         patron.frecuencia_uso += 1
-                        patron.estudios_ids = sorted(list(set(patron.estudios_ids + estudios_confirmados_ids_validos)))
-                        patron.save(update_fields=['frecuencia_uso', 'estudios_ids', 'fecha_actualizacion'])
+                        update_fields = ['frecuencia_uso', 'fecha_actualizacion']
+                        if not patron.es_oficial and is_admin:
+                            patron.estudios_ids = sorted(list(set(patron.estudios_ids + estudios_confirmados_ids_validos)))
+                            update_fields.append('estudios_ids')
+                        patron.save(update_fields=update_fields)
                     total_baterias_actualizadas += 1
                     break
 
-        # 5. Actualizar matriz de Co-ocurrencia estadística
+        # 5. Actualizar matriz de Co-ocurrencia estadística (acotada a MAX_ESTUDIOS_CONFIRMACION=40)
         if len(estudios_confirmados_ids_validos) >= 2:
             for a_id in estudios_confirmados_ids_validos:
                 for b_id in estudios_confirmados_ids_validos:
@@ -4501,9 +4720,14 @@ class OCRIntegrationService:
                     cooc, created = CoocurrenciaEstudio.objects.get_or_create(
                         estudio_a_id=a_id,
                         estudio_b_id=b_id,
-                        defaults={'veces_juntos': 1, 'indice_afinidad': 0.75}
+                        defaults={
+                            'veces_juntos': 1,
+                            'indice_afinidad': 0.75,
+                            'estado_revision': estado_nuevo,
+                            'creado_por': creador_ref,
+                        }
                     )
-                    if not created:
+                    if not created and cooc.estado_revision == 'APROBADO':
                         cooc.veces_juntos += 1
                         cooc.indice_afinidad = min(1.0, 0.70 + (cooc.veces_juntos * 0.02))
                         cooc.save(update_fields=['veces_juntos', 'indice_afinidad', 'fecha_actualizacion'])
@@ -4605,6 +4829,7 @@ class OCRIntegrationService:
                 firma_visual_consulta=firma_consulta[:32],
                 texto_consulta=texto_consulta,
                 imagen_consulta=img_consulta,
+                creado_por=creador_ref,
                 estudios_confirmados_ids=est_conf_eval,
                 score_base=score_base_ev,
                 hog_cos=cls._to_finite_float(metricas_ev.get('hog_cos')),
@@ -4633,6 +4858,49 @@ class OCRIntegrationService:
         }
 
     @classmethod
+    def purgar_retencion_ocr(
+        cls,
+        dias: int = 180,
+        max_recortes: int = 5000,
+        max_feedbacks: int = 10000,
+    ) -> Dict[str, int]:
+        """
+        Retención / TTL / cap para RecorteImagenEstudio y FeedbackComparacionTrazo
+        protegiendo el límite de base de datos (DB_LIMITE_MB=500).
+        """
+        limite_fecha = timezone.now() - timedelta(days=max(1, int(dias)))
+        fb_del, _ = FeedbackComparacionTrazo.objects.filter(fecha_registro__lt=limite_fecha).delete()
+
+        total_fb = FeedbackComparacionTrazo.objects.count()
+        if total_fb > max_feedbacks:
+            exceso_fb = total_fb - max_feedbacks
+            ids_fb_del = list(
+                FeedbackComparacionTrazo.objects.order_by('fecha_registro', 'id')
+                .values_list('id', flat=True)[:exceso_fb]
+            )
+            if ids_fb_del:
+                d_extra, _ = FeedbackComparacionTrazo.objects.filter(id__in=ids_fb_del).delete()
+                fb_del += d_extra
+
+        rec_del, _ = (
+            RecorteImagenEstudio.objects
+            .filter(fecha_registro__lt=limite_fecha, votos_positivos__lt=3)
+            .delete()
+        )
+        total_rec = RecorteImagenEstudio.objects.count()
+        if total_rec > max_recortes:
+            exceso_rec = total_rec - max_recortes
+            ids_rec_del = list(
+                RecorteImagenEstudio.objects.order_by('votos_positivos', 'fecha_registro', 'id')
+                .values_list('id', flat=True)[:exceso_rec]
+            )
+            if ids_rec_del:
+                r_extra, _ = RecorteImagenEstudio.objects.filter(id__in=ids_rec_del).delete()
+                rec_del += r_extra
+
+        return {'recortes_eliminados': rec_del, 'feedbacks_eliminados': fb_del}
+
+    @classmethod
     def procesar_orden_medica_en_memoria(
         cls,
         archivo_imagen: BinaryIO,
@@ -4644,6 +4912,7 @@ class OCRIntegrationService:
 
         if not ocr_url:
             raise ValidationError("OCR_SERVICE_URL no está configurada en las variables de entorno.")
+        ocr_url = cls._validar_url_servicio_ia(ocr_url, 'OCR_SERVICE_URL')
 
         if hasattr(archivo_imagen, 'seek'):
             archivo_imagen.seek(0)
@@ -4667,7 +4936,7 @@ class OCRIntegrationService:
             elif isinstance(data_respuesta, list):
                 textos_detectados = data_respuesta
         except requests.exceptions.RequestException as exc:
-            logger.error("Error al conectar con el microservicio OCR LAN (%s): %s", ocr_url, exc)
+            logger.error("Error al conectar con el microservicio OCR LAN (%s).", type(exc).__name__)
             return []
 
         resultado = cls.mapear_textos_con_estudios(textos_detectados)

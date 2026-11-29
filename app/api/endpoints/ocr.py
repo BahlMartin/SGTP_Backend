@@ -1,8 +1,11 @@
 """
 Controlador de Endpoints para Integración OCR, Memoria Adaptativa y Retroalimentación de Patrones.
 """
+from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.urls import path
+from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -20,10 +23,32 @@ from app.schemas.ocr import (
     InterpretarRecortesRequestSerializer
 )
 from app.services.ocr_service import OCRIntegrationService
-from app.models.studies import PerfilEstudioPatron, Estudios, CalibracionComparadorVisual
+from app.models.studies import (
+    PerfilEstudioPatron,
+    Estudios,
+    EstudioAliasAprendido,
+    RecorteImagenEstudio,
+    CoocurrenciaEstudio,
+    CalibracionComparadorVisual,
+)
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
-from app.core.permissions import IsAdmisionOrJefa, IsJefaRole
+from app.core.image_validation import ImageValidationError, validar_bytes_imagen
+from app.core.permissions import IsAdmisionOrJefa, IsJefaRole, IsAdminRole
 from app.services.audit_service import AuditService
+
+
+def _parse_strict_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ('true', '1', 'yes', 'si', 'sí', 'on'):
+            return True
+        if s in ('false', '0', 'no', 'off', ''):
+            return False
+    return default
 
 
 class EscanearRecetaOCRView(APIView):
@@ -38,23 +63,34 @@ class EscanearRecetaOCRView(APIView):
     """
     parser_classes = [JSONParser, MultiPartParser, FormParser]
     permission_classes = [IsAuthenticated, IsAdmisionOrJefa]
+    throttle_scope = 'ocr'
     serializer_class = RecetaUploadSerializer
 
     @extend_schema(request=RecetaUploadSerializer, responses={200: OCRScanResponseSerializer})
     def post(self, request: Request) -> Response:
-        # 1. Modo Frontend OCR: Recepción de array de textos ya digitalizados
-        textos = request.data.get('textos')
-        firmas_visuales = request.data.get('firmas_visuales')
-        recortes_imagen = request.data.get('recortes_imagen')
-        usar_vision_ia = bool(request.data.get('usar_vision_ia', False))
-        deduplicar_imagenes = bool(request.data.get('deduplicar_imagenes', False))
-        if textos is not None:
-            if not isinstance(textos, list):
-                return Response(
-                    {"error": "FORMATO_INVALIDO", "detail": "El campo 'textos' debe ser un array de cadenas de texto."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+        # Validar payload dual con RecetaUploadSerializer (límites de listas, longitudes y DataURLs)
+        if 'textos' in request.data and not isinstance(request.data.get('textos'), list):
+            return Response(
+                {"error": "FORMATO_INVALIDO", "detail": "El campo 'textos' debe ser un array de cadenas de texto."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
+        serializer = self.serializer_class(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "DATOS_INVALIDOS", "detail": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        data = serializer.validated_data
+        textos = data.get('textos')
+        firmas_visuales = data.get('firmas_visuales')
+        recortes_imagen = data.get('recortes_imagen')
+        usar_vision_ia = _parse_strict_bool(request.data.get('usar_vision_ia', data.get('usar_vision_ia', False)))
+        deduplicar_imagenes = _parse_strict_bool(request.data.get('deduplicar_imagenes', data.get('deduplicar_imagenes', False)))
+
+        # 1. Modo Frontend OCR: Recepción de array de textos ya digitalizados
+        if textos is not None:
             resultado = OCRIntegrationService.mapear_textos_con_estudios(
                 textos,
                 firmas_visuales=firmas_visuales if isinstance(firmas_visuales, list) else None,
@@ -92,7 +128,16 @@ class EscanearRecetaOCRView(APIView):
                 status=status.HTTP_200_OK
             )
 
-        # 2. Modo Backend OCR: Recepción de archivo binario multipart
+        # 2. Modo Backend OCR Legado (O8): deshabilitado por defecto
+        if not bool(getattr(settings, 'OCR_LEGACY_UPLOAD_ENABLED', False)):
+            return Response(
+                {
+                    "error": "LEGACY_OCR_DESHABILITADO",
+                    "detail": "El modo legado de carga directa de imágenes está deshabilitado por configuración.",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         archivo = request.FILES.get('file') or request.FILES.get('imagen')
         if not archivo:
             return Response(
@@ -100,16 +145,33 @@ class EscanearRecetaOCRView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        content_type = getattr(archivo, 'content_type', '')
-        if not (content_type.startswith('image/') or archivo.name.lower().endswith(('.jpg', '.jpeg', '.png'))):
+        max_legacy_bytes = 8 * 1024 * 1024
+        if getattr(archivo, 'size', 0) > max_legacy_bytes:
             return Response(
-                {"error": "FORMATO_INVALIDO", "detail": "El archivo proporcionado debe ser una imagen válida (JPG, PNG)."},
+                {"error": "ARCHIVO_DEMASIADO_GRANDE", "detail": "El archivo supera el límite de 8 MB."},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        if hasattr(archivo, 'seek'):
+            archivo.seek(0)
+        raw_bytes = archivo.read(max_legacy_bytes + 1)
+        if len(raw_bytes) > max_legacy_bytes:
+            return Response(
+                {"error": "ARCHIVO_DEMASIADO_GRANDE", "detail": "El archivo supera el límite de 8 MB."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        try:
+            validar_bytes_imagen(raw_bytes, max_bytes=max_legacy_bytes)
+        except ImageValidationError as exc:
+            return Response(
+                {"error": "FORMATO_INVALIDO", "detail": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if hasattr(archivo, 'seek'):
+            archivo.seek(0)
+
         sugerencias = OCRIntegrationService.procesar_orden_medica_en_memoria(
             archivo_imagen=archivo,
-            nombre_archivo=archivo.name
         )
 
         AuditService.registrar_evento(
@@ -120,7 +182,6 @@ class EscanearRecetaOCRView(APIView):
             metadata={
                 'estudios_detectados': len(sugerencias),
                 'modo': 'backend_file',
-                'archivo': archivo.name
             },
             request=request
         )
@@ -147,6 +208,7 @@ class RetroalimentarOCRView(APIView):
     """
     parser_classes = [JSONParser]
     permission_classes = [IsAuthenticated, IsAdmisionOrJefa]
+    throttle_scope = 'ocr'
     serializer_class = RetroalimentacionOCRSerializer
 
     @extend_schema(request=RetroalimentacionOCRSerializer)
@@ -177,7 +239,8 @@ class RetroalimentarOCRView(APIView):
             renglones_confirmados=data.get('renglones_confirmados', []),
             lineas_descartadas=data.get('lineas_descartadas', []),
             recortes_descartados=data.get('recortes_descartados', []),
-            evaluaciones_trazos=data.get('evaluaciones_trazos', [])
+            evaluaciones_trazos=data.get('evaluaciones_trazos', []),
+            usuario=request.user,
         )
 
         AuditService.registrar_evento(
@@ -207,10 +270,20 @@ class InterpretarRecortesIAView(APIView):
     """
     parser_classes = [JSONParser]
     permission_classes = [IsAuthenticated, IsAdmisionOrJefa]
+    throttle_scope = 'ocr_ia'
     serializer_class = InterpretarRecortesRequestSerializer
 
     @extend_schema(request=InterpretarRecortesRequestSerializer)
     def post(self, request: Request) -> Response:
+        if not OCRIntegrationService.vision_ia_habilitada():
+            return Response(
+                {
+                    "error": "VISION_IA_DESHABILITADA",
+                    "detail": "La asistencia de Visión IA está deshabilitada por configuración (OCR_VISION_ENABLED=False).",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         serializer = self.serializer_class(data=request.data)
         if not serializer.is_valid():
             return Response(
@@ -218,6 +291,21 @@ class InterpretarRecortesIAView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        daily_limit = int(getattr(settings, 'OCR_IA_DAILY_LIMIT_POR_USUARIO', 100) or 0)
+        quota_key = f"ocr_ia_daily:{request.user.pk}:{timezone.localdate().isoformat()}"
+        if daily_limit > 0:
+            usado_hoy = int(cache.get(quota_key) or 0)
+            if usado_hoy >= daily_limit:
+                return Response(
+                    {
+                        "error": "CUPO_DIARIO_IA_AGOTADO",
+                        "detail": "Se alcanzó el cupo diario de consultas a Visión IA para este usuario.",
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+            cache.set(quota_key, usado_hoy + 1, timeout=86400)
+
+        provider = str(getattr(settings, 'OCR_VISION_PROVIDER', 'gemini') or 'gemini').strip().lower()
         data = serializer.validated_data
         imagen_contextual = data.get('imagen_contextual') or ''
         if imagen_contextual:
@@ -230,6 +318,7 @@ class InterpretarRecortesIAView(APIView):
             resultados = res.get('resultados') or []
             renglones_nuevos = res.get('renglones_nuevos') or []
             modelo_usado = res.get('modelo_usado') or OCRIntegrationService._resolver_modelo_gemini()
+            sha_ctx = OCRIntegrationService.calcular_sha256_dataurl(imagen_contextual)
 
             AuditService.registrar_evento(
                 accion=AccionAuditoria.RECETA_ESCANEADA,
@@ -238,7 +327,12 @@ class InterpretarRecortesIAView(APIView):
                 descripcion='Escaneo contextual con IA Gemini sobre orden médica saneada',
                 metadata={
                     'modo': 'receta_contextual_ia',
+                    'enviado_a_ia': True,
+                    'proveedor': provider,
+                    'modelo': modelo_usado,
                     'motor_ia': modelo_usado,
+                    'n_imagenes': 1,
+                    'sha256_imagen': sha_ctx,
                     'renglones_contexto': len(contexto_renglones),
                     'renglones_actualizados': len(resultados),
                     'renglones_nuevos': len(renglones_nuevos),
@@ -263,6 +357,10 @@ class InterpretarRecortesIAView(APIView):
         recortes = data.get('recortes') or []
         resultados = OCRIntegrationService.interpretar_recortes_seleccionados(recortes)
         modelo_usado = OCRIntegrationService._resolver_modelo_gemini()
+        sha_primera = (
+            OCRIntegrationService.calcular_sha256_dataurl(recortes[0].get('imagen_recorte', ''))
+            if recortes else ''
+        )
 
         AuditService.registrar_evento(
             accion=AccionAuditoria.RECETA_ESCANEADA,
@@ -273,7 +371,12 @@ class InterpretarRecortesIAView(APIView):
                 'recortes_enviados': len(recortes),
                 'recortes_resueltos': sum(1 for r in resultados if r.get('recomendados')),
                 'modo': 'recortes_bajo_demanda_ia',
+                'enviado_a_ia': True,
+                'proveedor': provider,
+                'modelo': modelo_usado,
                 'motor_ia': modelo_usado,
+                'n_imagenes': len(recortes),
+                'sha256_imagen': sha_primera,
             },
             request=request
         )
@@ -299,7 +402,7 @@ class PatronesPerfilesView(APIView):
     permission_classes = [IsAuthenticated, IsAdmisionOrJefa]
 
     def get(self, request: Request) -> Response:
-        patrones = PerfilEstudioPatron.objects.filter(activo=True)
+        patrones = PerfilEstudioPatron.objects.filter(activo=True, estado_revision='APROBADO')
         data = []
         for p in patrones:
             estudios_nombres = list(
@@ -406,6 +509,104 @@ class ConfiguracionOcrView(APIView):
         return self.patch(request)
 
 
+class ModeracionPendientesOCRView(APIView):
+    """
+    Moderación exclusiva de Admin (Q3): lista y aprueba/rechaza aprendizajes OCR
+    en estado PENDIENTE (alias, recortes, patrones y co-ocurrencias).
+    """
+    parser_classes = [JSONParser]
+    permission_classes = [IsAuthenticated, IsAdminRole]
+
+    def get(self, request: Request) -> Response:
+        alias_pend = list(
+            EstudioAliasAprendido.objects.filter(estado_revision='PENDIENTE')
+            .values('id', 'texto_patron', 'estudio_id', 'veces_confirmado', 'creado_por_id')[:100]
+        )
+        recortes_pend = list(
+            RecorteImagenEstudio.objects.filter(estado_revision='PENDIENTE')
+            .values('id', 'texto_detectado', 'firma_visual', 'es_descarte', 'creado_por_id')[:100]
+        )
+        patrones_pend = list(
+            PerfilEstudioPatron.objects.filter(estado_revision='PENDIENTE')
+            .values('id', 'nombre_perfil', 'estudios_ids', 'es_oficial', 'creado_por_id')[:100]
+        )
+        cooc_pend = list(
+            CoocurrenciaEstudio.objects.filter(estado_revision='PENDIENTE')
+            .values('id', 'estudio_a_id', 'estudio_b_id', 'veces_juntos', 'creado_por_id')[:100]
+        )
+        return Response(
+            {
+                'alias': alias_pend,
+                'recortes': recortes_pend,
+                'patrones': patrones_pend,
+                'coocurrencias': cooc_pend,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request: Request) -> Response:
+        tipo = str(request.data.get('tipo') or '').strip().lower()
+        accion = str(request.data.get('accion') or '').strip().lower()
+        obj_id = request.data.get('id')
+
+        if tipo not in ('alias', 'recorte', 'patron', 'coocurrencia') or accion not in ('aprobar', 'rechazar'):
+            return Response(
+                {"error": "DATOS_INVALIDOS", "detail": "Indique tipo (alias|recorte|patron|coocurrencia) y accion (aprobar|rechazar)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(obj_id, int) or isinstance(obj_id, bool) or obj_id <= 0:
+            return Response(
+                {"error": "DATOS_INVALIDOS", "detail": "El campo 'id' debe ser un entero positivo."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        model_map = {
+            'alias': EstudioAliasAprendido,
+            'recorte': RecorteImagenEstudio,
+            'patron': PerfilEstudioPatron,
+            'coocurrencia': CoocurrenciaEstudio,
+        }
+        model_cls = model_map[tipo]
+        obj = model_cls.objects.filter(pk=obj_id).first()
+        if obj is None:
+            return Response(
+                {"error": "NO_ENCONTRADO", "detail": "Registro OCR no encontrado."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if tipo == 'alias':
+            if accion == 'aprobar':
+                nuevo_estado = 'DESCARTADO' if obj.estudio_id is None else 'APROBADO'
+                if obj.estudio_id is None:
+                    EstudioAliasAprendido.objects.filter(
+                        texto_patron=obj.texto_patron,
+                        estudio__isnull=False,
+                    ).exclude(estado_revision='REVISADO_JEFA').update(estado_revision='DESCARTADO')
+            else:
+                nuevo_estado = 'RECHAZADO'
+        else:
+            nuevo_estado = 'APROBADO' if accion == 'aprobar' else 'RECHAZADO'
+
+        obj.estado_revision = nuevo_estado
+        obj.save(update_fields=['estado_revision'])
+
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.OCR_CORREGIDO,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f"Moderación Admin OCR ({tipo} #{obj_id} -> {nuevo_estado})",
+            entidad_tipo=model_cls.__name__,
+            entidad_id=obj_id,
+            metadata={'tipo': tipo, 'accion': accion, 'estado_revision': nuevo_estado},
+            request=request,
+        )
+
+        return Response(
+            {'success': True, 'tipo': tipo, 'id': obj_id, 'estado_revision': nuevo_estado},
+            status=status.HTTP_200_OK,
+        )
+
+
 app_name = 'ocr_endpoints'
 
 urlpatterns = [
@@ -414,6 +615,7 @@ urlpatterns = [
     path('retroalimentar/', RetroalimentarOCRView.as_view(), name='ocr-retroalimentar'),
     path('patrones/', PatronesPerfilesView.as_view(), name='ocr-patrones'),
     path('configuracion/', ConfiguracionOcrView.as_view(), name='ocr-configuracion'),
+    path('moderacion/', ModeracionPendientesOCRView.as_view(), name='ocr-moderacion'),
 ]
 
 __all__ = [
@@ -422,5 +624,6 @@ __all__ = [
     'RetroalimentarOCRView',
     'PatronesPerfilesView',
     'ConfiguracionOcrView',
+    'ModeracionPendientesOCRView',
     'urlpatterns',
 ]

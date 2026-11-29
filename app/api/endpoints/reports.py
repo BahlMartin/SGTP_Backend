@@ -1,6 +1,7 @@
 """
 Controlador de Endpoints para Reportes Diarios, Métricas y Descarga de PDF y Excel.
 """
+from django.conf import settings
 from django.http import HttpResponse
 from django.urls import path, include
 from rest_framework import viewsets, status
@@ -15,7 +16,7 @@ from app.models.report import HistorialReporteDiario
 from app.schemas.report import HistorialReporteDiarioSerializer, DispararReporteRequestSerializer
 from app.services.reports.report_facade import ReportFacade
 from app.services.audit_service import AuditService
-from app.models.audit import AccionAuditoria, ResultadoAuditoria
+from app.models.audit import AccionAuditoria, ResultadoAuditoria, CategoriaAuditoria
 from app.core.permissions import IsSecretariaOrJefa, IsJefaRole
 from app.core.validators import validar_rango_fechas, validar_formato_email
 
@@ -168,6 +169,22 @@ class DispararEnvioReporteView(APIView):
                 )
             email_destinatario = validar_formato_email(user_email)
 
+        allowed_domains = [
+            str(d).strip().lower()
+            for d in (getattr(settings, 'REPORT_EMAIL_ALLOWED_DOMAINS', None) or [])
+            if str(d).strip()
+        ]
+        dominio = email_destinatario.rsplit('@', 1)[-1].lower()
+        if not allowed_domains or dominio not in allowed_domains:
+            return Response(
+                {
+                    "error": "DOMINIO_EMAIL_NO_PERMITIDO",
+                    "detail": "El dominio del correo destinatario no está autorizado para recibir reportes.",
+                    "detalle": "El dominio del correo destinatario no está autorizado para recibir reportes.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         fecha_desde, fecha_hasta = validar_rango_fechas(
             request.data.get('fecha') if isinstance(request.data, dict) else None,
             request.data.get('fecha_desde') if isinstance(request.data, dict) else None,
@@ -191,19 +208,41 @@ class DispararEnvioReporteView(APIView):
 
         serializer = HistorialReporteDiarioSerializer(historial)
         if not historial.exitoso:
-            detalle_error = (
-                f"No se pudo enviar el reporte al correo {email_destinatario}. "
-                f"{historial.error_detalle or 'Verifique el destinatario o la conexión con el servidor de correo.'}"
-            ).strip()
+            AuditService.registrar_evento(
+                accion=AccionAuditoria.REPORTE_ENVIADO,
+                categoria=CategoriaAuditoria.REPORTES,
+                usuario=request.user,
+                resultado=ResultadoAuditoria.FALLO,
+                descripcion=f'Fallo al enviar reporte asistencial por correo ({fecha_desde} - {fecha_hasta})',
+                entidad_tipo='HistorialReporteDiario',
+                entidad_id=historial.pk,
+                metadata={'destinatario': email_destinatario},
+                request=request,
+            )
+            detalle_error = "No se pudo enviar el reporte por correo electrónico. Contacte al administrador."
+            res_data = dict(serializer.data)
+            res_data.pop('error_detalle', None)
             return Response(
                 {
                     "error": "ERROR_ENVIO_CORREO",
                     "detail": detalle_error,
                     "detalle": detalle_error,
-                    "resultado": serializer.data
+                    "resultado": res_data,
                 },
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.REPORTE_ENVIADO,
+            categoria=CategoriaAuditoria.REPORTES,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f'Reporte asistencial enviado por correo ({fecha_desde} - {fecha_hasta})',
+            entidad_tipo='HistorialReporteDiario',
+            entidad_id=historial.pk,
+            metadata={'destinatario': email_destinatario},
+            request=request,
+        )
 
         return Response(
             {

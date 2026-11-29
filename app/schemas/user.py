@@ -2,6 +2,8 @@
 Serializadores DRF y Esquemas para Autenticación, Gestión de Personal y Turnos.
 """
 from typing import Any, Dict
+from django.contrib.auth.password_validation import validate_password as django_validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -120,6 +122,21 @@ class PersonalSerializer(serializers.ModelSerializer):
     def validate_apellidos(self, value: str) -> str:
         validar_solo_letras_min2(value)
         return value.strip()
+
+    def validate_password(self, value: str) -> str:
+        if value:
+            user_ctx = self.instance
+            if user_ctx is None:
+                user_ctx = Personal(
+                    email=str(self.initial_data.get('email') or ''),
+                    nombre=str(self.initial_data.get('nombre') or ''),
+                    apellidos=str(self.initial_data.get('apellidos') or ''),
+                )
+            try:
+                django_validate_password(value, user=user_ctx)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(list(exc.messages))
+        return value
 
     def validate(self, attributes: Dict[str, Any]) -> Dict[str, Any]:
         inicio = attributes.get('inicio_turno')

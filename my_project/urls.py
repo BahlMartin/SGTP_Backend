@@ -1,18 +1,23 @@
 """
 Enrutador Principal de URLs para SGTP Backend.
 """
+from django.http import JsonResponse
 from django.urls import path, include
-from django.views.generic import RedirectView
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularRedocView,
     SpectacularSwaggerView,
 )
 
+
+def _root_not_found(_request):
+    return JsonResponse({'detail': 'Not found.'}, status=404)
+
+
 urlpatterns = [
-    # Redirección raíz a la documentación Swagger
-    path('', RedirectView.as_view(url='/api/docs/', permanent=False), name='root-redirect'),
-    # Documentación OpenAPI / Swagger
+    # Respuesta neutra en raíz (sin exponer Swagger)
+    path('', _root_not_found, name='root-not-found'),
+    # Documentación OpenAPI / Swagger (protegida por IsAdminRole en SPECTACULAR_SETTINGS)
     path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
     path('api/docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
     path('api/redoc/', SpectacularRedocView.as_view(url_name='schema'), name='redoc'),

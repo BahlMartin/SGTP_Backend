@@ -9,7 +9,7 @@ from app.models.box import (
     EstadoBox,
     MotivoCierreBox,
 )
-from app.models.user import Personal
+from app.models.user import Personal, RolPersonal
 
 
 class PersonalBoxSummarySerializer(serializers.ModelSerializer):
@@ -73,14 +73,26 @@ class BoxSerializer(serializers.ModelSerializer):
         if asig_abierta and asig_abierta.ticket:
             ticket = asig_abierta.ticket
             paciente = ticket.paciente
-            return {
+            request = self.context.get('request')
+            user = getattr(request, 'user', None) if request else None
+            puede_ver_nombre = (
+                user is None
+                or (
+                    user.is_authenticated
+                    and getattr(user, 'is_active', True)
+                    and getattr(user, 'rol', None) in (RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN)
+                )
+            )
+            detalle = {
                 'id_ticket': str(ticket.id_ticket),
                 'num_totem': ticket.num_totem,
                 'clasificacion_triage': ticket.clasificacion_triage,
-                'paciente_nombre': f"{paciente.apellidos}, {paciente.nombre}" if paciente else "Paciente s/d",
                 'intentos_llamado': ticket.intentos_llamado,
                 'ultimo_llamado_at': ticket.ultimo_llamado_at.isoformat() if ticket.ultimo_llamado_at else None,
             }
+            if puede_ver_nombre:
+                detalle['paciente_nombre'] = f"{paciente.apellidos}, {paciente.nombre}" if paciente else "Paciente s/d"
+            return detalle
         return None
 
 

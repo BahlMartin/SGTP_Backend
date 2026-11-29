@@ -21,34 +21,55 @@ if env_file.exists():
 # ==============================================================================
 SECRET_KEY = env('DJANGO_SECRET_KEY')
 DEBUG = env.bool('DJANGO_DEBUG', default=False)
-ALLOWED_HOSTS = env.list('DJANGO_ALLOWED_HOSTS')
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in env.list('DJANGO_ALLOWED_HOSTS')
+    if h.strip() and h.strip() not in ('.vercel.app', '*.vercel.app')
+]
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
-USE_X_FORWARDED_HOST = True
+# Deshabilitado por defecto para evitar Host header spoofing fuera del proxy confiable
+USE_X_FORWARDED_HOST = env.bool('DJANGO_USE_X_FORWARDED_HOST', default=False)
 
-CORS_ALLOWED_ORIGINS = env.list('DJANGO_CORS_ALLOWED_ORIGINS')
+SECURE_SSL_REDIRECT = env.bool('DJANGO_SECURE_SSL_REDIRECT', default=not DEBUG)
+SECURE_HSTS_SECONDS = env.int('DJANGO_SECURE_HSTS_SECONDS', default=31536000 if not DEBUG else 0)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
+SECURE_CONTENT_TYPE_NOSNIFF = True
 
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https:\/\/.*\.vercel\.app$",
-    r"^http:\/\/localhost:\d+$",
-    r"^http:\/\/127\.0.0\.1:\d+$",
+SGTP_PROXY_SECRET = os.environ.get('SGTP_PROXY_SECRET', '')
+
+CORS_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in env.list('DJANGO_CORS_ALLOWED_ORIGINS')
+    if o.strip() and o.strip() not in ('.vercel.app', 'https://.vercel.app', '*.vercel.app')
 ]
 
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_ALL_ORIGINS = DEBUG
+CORS_ALLOW_ALL_ORIGINS = False
 
-CSRF_TRUSTED_ORIGINS = env.list('DJANGO_CSRF_TRUSTED_ORIGINS', default=CORS_ALLOWED_ORIGINS)
+CSRF_TRUSTED_ORIGINS = [
+    o.strip()
+    for o in env.list('DJANGO_CSRF_TRUSTED_ORIGINS', default=CORS_ALLOWED_ORIGINS)
+    if o.strip() and o.strip() not in ('.vercel.app', 'https://.vercel.app', '*.vercel.app')
+]
+
+ALLOWED_WS_ORIGINS = [
+    o.strip()
+    for o in env.list('ALLOWED_WS_ORIGINS', default=CORS_ALLOWED_ORIGINS)
+    if o.strip() and o.strip() not in ('.vercel.app', 'https://.vercel.app', '*.vercel.app')
+]
 
 # ==============================================================================
-# COOKIES & SESIONES (Soporte SPA Desacoplada Cross-Site / Vercel / Render)
+# COOKIES & SESIONES (Proxy same-site en Vercel /api -> SameSite=Lax + CSRF)
 # ==============================================================================
-SESSION_COOKIE_SAMESITE = env('DJANGO_SESSION_COOKIE_SAMESITE', default='Lax' if DEBUG else 'None')
+SESSION_COOKIE_SAMESITE = env('DJANGO_SESSION_COOKIE_SAMESITE', default='Lax')
 SESSION_COOKIE_SECURE = env.bool('DJANGO_SESSION_COOKIE_SECURE', default=not DEBUG)
 SESSION_COOKIE_HTTPONLY = True
 
-CSRF_COOKIE_SAMESITE = env('DJANGO_CSRF_COOKIE_SAMESITE', default='Lax' if DEBUG else 'None')
+CSRF_COOKIE_SAMESITE = env('DJANGO_CSRF_COOKIE_SAMESITE', default='Lax')
 CSRF_COOKIE_SECURE = env.bool('DJANGO_CSRF_COOKIE_SECURE', default=not DEBUG)
 CSRF_COOKIE_HTTPONLY = False
+CSRF_FAILURE_VIEW = 'app.core.authentication.csrf_failure_json'
 
 # Criptografía: Field-Level Encryption (Fernet) para Pacientes
 FERNET_ENCRYPTION_KEY = env('FERNET_ENCRYPTION_KEY')
@@ -65,6 +86,10 @@ OCR_SERVICE_URL = env('OCR_SERVICE_URL')
 OCR_SERVICE_TIMEOUT_SECONDS = env.int('OCR_SERVICE_TIMEOUT_SECONDS', default=15)
 OCR_SIMILARITY_THRESHOLD = env.int('OCR_SIMILARITY_THRESHOLD', default=80)
 OCR_VISUAL_SHORTLIST_CAP = env.int('OCR_VISUAL_SHORTLIST_CAP', default=20)
+OCR_VISION_ENABLED = env.bool('OCR_VISION_ENABLED', default=False)
+OCR_LEGACY_UPLOAD_ENABLED = env.bool('OCR_LEGACY_UPLOAD_ENABLED', default=False)
+OCR_IA_DAILY_LIMIT_POR_USUARIO = env.int('OCR_IA_DAILY_LIMIT_POR_USUARIO', default=100)
+OCR_SERVICE_ALLOWED_HOSTS = env.list('OCR_SERVICE_ALLOWED_HOSTS', default=[])
 OCR_VISION_API_KEY = env('OCR_VISION_API_KEY', default=env('GEMINI_API_KEY', default=''))
 OCR_VISION_PROVIDER = env('OCR_VISION_PROVIDER', default='gemini')
 OCR_VISION_MODEL = env('OCR_VISION_MODEL', default='gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash')
@@ -72,9 +97,14 @@ OCR_VISION_RETRY_DELAY_SECONDS = env.float('OCR_VISION_RETRY_DELAY_SECONDS', def
 OCR_VISION_OLLAMA_URL = env('OCR_VISION_OLLAMA_URL', default='http://localhost:11434')
 OCR_VISION_TIMEOUT_SECONDS = env.float('OCR_VISION_TIMEOUT_SECONDS', default=20.0)
 
+# Límites globales de subida / payload en memoria (anti-DoS)
+DATA_UPLOAD_MAX_MEMORY_SIZE = env.int('DATA_UPLOAD_MAX_MEMORY_SIZE', default=10 * 1024 * 1024)
+FILE_UPLOAD_MAX_MEMORY_SIZE = env.int('FILE_UPLOAD_MAX_MEMORY_SIZE', default=8 * 1024 * 1024)
+
 CORS_ALLOW_HEADERS = list(default_headers) + [
     'authorization',
     'x-monitor-token',
+    'x-totem-token',
 ]
 
 # ==============================================================================
@@ -116,7 +146,6 @@ MIDDLEWARE = [
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
-    'app.middlewares.security.JWEDecryptionMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'auditlog.middleware.AuditlogMiddleware',
@@ -216,13 +245,30 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 REST_FRAMEWORK = {
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'app.core.authentication.CsrfExemptSessionAuthentication',
         'rest_framework.authentication.SessionAuthentication',
-        'rest_framework.authentication.BasicAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+        'rest_framework.throttling.ScopedRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '60/min',
+        'user': '300/min',
+        'login': '10/min',
+        'emergency': '3/min',
+        'unlock_pantalla': '5/min',
+        'totem': '20/min',
+        'push': '10/min',
+        'tts': '30/min',
+        'busqueda': '30/min',
+        'ocr': '30/min',
+        'ocr_ia': '10/min',
+        'ping': '120/min',
+    },
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 50,
 }
@@ -232,6 +278,7 @@ SPECTACULAR_SETTINGS = {
     'DESCRIPTION': 'API REST asistencial hospitalaria de alta concurrencia con triage multibox y seguridad FLE/JWE.',
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
+    'SERVE_PERMISSIONS': ['app.core.permissions.IsAdminRole'],
     'ENUM_NAME_OVERRIDES': {
         'EstadoTicketEnum': 'app.models.ticket.EstadoTicket',
         'EstadoBoxEnum': 'app.models.box.EstadoBox',
@@ -246,7 +293,25 @@ CELERY_RESULT_BACKEND = env('CELERY_RESULT_BACKEND')
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
-CELERY_TIMEZONE = 'UTC'
+CELERY_TIMEZONE = 'America/Argentina/Buenos_Aires'
+CELERY_ENABLE_UTC = False
+
+# Caché (LocMemCache por defecto en Render Free; RedisCache si existe REDIS_URL)
+REDIS_URL = env('REDIS_URL', default='').strip()
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'sgtp-default-cache',
+        }
+    }
 
 # Channels Layer en Memoria RAM (Sin necesidad de usar Redis)
 CHANNEL_LAYERS = {
@@ -266,6 +331,11 @@ EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD')
 EMAIL_USE_TLS = env.bool('EMAIL_USE_TLS', default=True)
 EMAIL_USE_SSL = env.bool('EMAIL_USE_SSL', default=False)
 DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL')
+REPORT_EMAIL_ALLOWED_DOMAINS = [
+    d.strip().lower()
+    for d in env.list('REPORT_EMAIL_ALLOWED_DOMAINS', default=[])
+    if d.strip()
+]
 
 # ==============================================================================
 # 11. AUDITORÍA INALTERABLE (django-auditlog)
@@ -288,4 +358,33 @@ VAPID_PUBLIC_KEY = env('VAPID_PUBLIC_KEY', default='')
 VAPID_PRIVATE_KEY = env('VAPID_PRIVATE_KEY', default='')
 VAPID_SUBJECT = env('VAPID_SUBJECT', default='mailto:sgtp@hospital.local')
 MONITOR_BOX_DEFAULT_PASSCODE = env('MONITOR_BOX_DEFAULT_PASSCODE', default='')
+
+# ==============================================================================
+# 14. LOGGING GLOBAL CON REDACCIÓN DE SECRETOS
+# ==============================================================================
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'filters': {
+        'redact_secrets': {
+            '()': 'app.core.logging_filters.SecretRedactionFilter',
+        },
+    },
+    'formatters': {
+        'standard': {
+            'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'filters': ['redact_secrets'],
+            'formatter': 'standard',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': 'INFO',
+    },
+}
 

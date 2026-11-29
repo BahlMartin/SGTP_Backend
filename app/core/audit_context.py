@@ -2,6 +2,7 @@
 Variables de contexto y resolución de red para auditoría operacional (SGTP).
 Ubicado en core para evitar ciclos de importación entre middlewares y servicios.
 """
+import secrets
 from typing import Tuple
 from contextvars import ContextVar
 from django.conf import settings
@@ -17,20 +18,25 @@ audit_device_summary: ContextVar[str] = ContextVar('audit_device_summary', defau
 def resolver_ip_cliente(request: HttpRequest) -> Tuple[str, str, bool]:
     """
     Determina la dirección IP del cliente a través de la cadena de proxies inversos (Vercel -> Render -> Daphne/Django).
+    Solo confía en X-Forwarded-For si X-SGTP-Proxy-Secret coincide con settings.SGTP_PROXY_SECRET.
     Calcula desde la derecha según settings.AUDITORIA_PROXY_HOPS (por defecto 2).
     Retorna: (ip_resuelta, cadena_cruda, es_confiable)
     """
+    remote_addr = request.META.get('REMOTE_ADDR', '127.0.0.1')
     x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
     cadena_cruda = x_forwarded_for.strip() if x_forwarded_for else ''
     hops_configurados = getattr(settings, 'AUDITORIA_PROXY_HOPS', 2)
 
     if not cadena_cruda:
-        remote_addr = request.META.get('REMOTE_ADDR', '127.0.0.1')
         return remote_addr, remote_addr, True
+
+    proxy_secret = getattr(settings, 'SGTP_PROXY_SECRET', '') or ''
+    header_secret = request.META.get('HTTP_X_SGTP_PROXY_SECRET', '') or ''
+    if not proxy_secret or not secrets.compare_digest(header_secret, proxy_secret):
+        return remote_addr, cadena_cruda, False
 
     partes = [p.strip() for p in cadena_cruda.split(',') if p.strip()]
     if not partes:
-        remote_addr = request.META.get('REMOTE_ADDR', '127.0.0.1')
         return remote_addr, cadena_cruda, False
 
     if len(partes) >= hops_configurados:

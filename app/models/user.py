@@ -177,10 +177,12 @@ class Personal(AbstractBaseUser):
         self.save(update_fields=['activo', 'cant_intentos'])
 
     def bloquear(self) -> None:
-        """Bloquea administrativamente al personal fijando intentos al máximo y desactivando la cuenta."""
+        """Bloquea administrativamente al personal fijando intentos al máximo, desactiva la cuenta e invalida accesos."""
         self.activo = False
         self.cant_intentos = 3
         self.save(update_fields=['activo', 'cant_intentos'])
+        from app.services.auth_service import AuthenticationService
+        AuthenticationService.invalidar_accesos_usuario(self)
 
     def clean(self) -> None:
         """Validaciones de integridad y reglas de negocio del personal."""
@@ -192,9 +194,11 @@ class Personal(AbstractBaseUser):
         validar_dni_positivo(self.dni)
 
     def delete(self, using=None, keep_parents: bool = False):
-        """Borrado lógico: desactiva la cuenta del personal."""
+        """Borrado lógico: desactiva la cuenta del personal e invalida sesiones y accesos."""
         self.activo = False
         self.save(update_fields=['activo'])
+        from app.services.auth_service import AuthenticationService
+        AuthenticationService.invalidar_accesos_usuario(self)
         return 1, {self._meta.label: 1}
 
     def hard_delete(self, using=None, keep_parents: bool = False):

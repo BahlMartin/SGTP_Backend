@@ -67,14 +67,19 @@ def validar_formato_fecha(valor: Optional[Any], formato: str = '%Y-%m-%d') -> Op
         )
 
 
+MAX_RANGO_DIAS_REPORTE = 90
+
+
 def validar_rango_fechas(
     fecha_raw: Optional[Any] = None,
     fecha_desde_raw: Optional[Any] = None,
-    fecha_hasta_raw: Optional[Any] = None
+    fecha_hasta_raw: Optional[Any] = None,
+    max_dias: int = MAX_RANGO_DIAS_REPORTE,
 ) -> Tuple[Optional[date], Optional[date]]:
     """
     Valida y resuelve un rango de fechas [fecha_desde, fecha_hasta] o una fecha única.
     - Si se proveen `fecha_desde` y/o `fecha_hasta`, se validan y se asegura que `fecha_desde <= fecha_hasta`.
+    - Limita la amplitud máxima a `max_dias` (90 días por defecto).
     - Si no se proveen, se utiliza `fecha` como día único (`(fecha, fecha)`).
     """
     fecha_unica = validar_formato_fecha(fecha_raw)
@@ -91,6 +96,14 @@ def validar_rango_fechas(
                     "detail": "La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
                 },
                 code="RANGO_FECHAS_INVALIDO"
+            )
+        if inicio and fin and (fin - inicio).days > max_dias:
+            raise DRFValidationError(
+                {
+                    "error": "RANGO_FECHAS_EXCEDIDO",
+                    "detail": f"El rango máximo permitido es de {max_dias} días."
+                },
+                code="RANGO_FECHAS_EXCEDIDO"
             )
         return inicio, fin
 

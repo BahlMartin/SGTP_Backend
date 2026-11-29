@@ -1,61 +1,18 @@
 """
 Middlewares de seguridad específicos de SGTP:
-- JWEDecryptionMiddleware: Descifrado transparente de payloads JWE RFC 7516.
 - ShiftScheduleRestrictionMiddleware: Control estricto de horarios y turnos de personal.
 """
-import json
 import logging
-from typing import Callable, Any
+from datetime import timedelta
+from typing import Callable
+from django.db.models import F
 from django.http import HttpRequest, HttpResponse, JsonResponse
-from django.conf import settings
 from django.utils import timezone
 
-from app.core.jwe import decrypt_payload_jwe
 from app.models.user import RolPersonal, HabilitacionHoraria
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
 
 logger = logging.getLogger(__name__)
-
-
-class JWEDecryptionMiddleware:
-    """
-    Interpreta peticiones con el encabezado 'X-Payload-Encrypted: JWE' o 'Content-Type: application/jose'.
-    Desencripta el cuerpo JWE compacto utilizando la clave simétrica centralizada en .env
-    y sustituye el body con el JSON plano original para que DRF lo procese normalmente.
-    """
-
-    def __init__(self, get_response: Callable[[HttpRequest], HttpResponse]) -> None:
-        self.get_response = get_response
-
-    def __call__(self, request: HttpRequest) -> HttpResponse:
-        is_jwe_header = request.headers.get('X-Payload-Encrypted') == 'JWE'
-        is_jose_type = request.content_type == 'application/jose'
-
-        if is_jwe_header or is_jose_type:
-            try:
-                raw_body = request.body.decode('utf-8').strip()
-                if raw_body.startswith('"') and raw_body.endswith('"'):
-                    raw_body = json.loads(raw_body)
-
-                # Desencriptación JWE RFC 7516
-                payload_dict = decrypt_payload_jwe(raw_body)
-
-                # Reemplazar el payload del request con el JSON desencriptado
-                new_body = json.dumps(payload_dict).encode('utf-8')
-                request._body = new_body
-                request.META['CONTENT_TYPE'] = 'application/json'
-            except Exception as exc:
-                logger.error("Error al desencriptar payload JWE entrante: %s", exc)
-                return JsonResponse(
-                    {
-                        "error": "JWE_DECRYPTION_FAILED",
-                        "detail": "El payload proporcionado no pudo ser autenticado o descifrado.",
-                        "reason": str(exc)
-                    },
-                    status=400
-                )
-
-        return self.get_response(request)
 
 
 class ShiftScheduleRestrictionMiddleware:
@@ -68,14 +25,17 @@ class ShiftScheduleRestrictionMiddleware:
     EXEMPT_PATHS = [
         '/app/auth/login/',
         '/app/auth/logout/',
+        '/app/auth/csrf/',
+        '/app/auth/ping/',
         '/app/auth/emergency-unlock/',
+        '/app/turnos-recepcion/totem/',
+        '/app/monitores/totem/desbloquear/',
+        '/app/monitores/totem/estado-acceso/',
         '/app/monitores/publico/',
         '/app/monitores/push/',
         '/app/monitores/box/',
         '/app/monitores/tts/admision/',
         '/app/monitores/tts/box/',
-        '/api/schema/',
-        '/api/docs/',
         '/static/',
         '/admin/',
     ]
@@ -84,7 +44,7 @@ class ShiftScheduleRestrictionMiddleware:
         self.get_response = get_response
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
-        # Permitir rutas públicas de autenticación y documentación
+        # Permitir rutas públicas de autenticación y kioscos
         if any(request.path.startswith(path) for path in self.EXEMPT_PATHS):
             return self.get_response(request)
 
@@ -105,27 +65,41 @@ class ShiftScheduleRestrictionMiddleware:
             now_date = now_dt.date()
             dia_actual = now_date.weekday()
 
-            # 1. Verificar si hoy es día laboral habitual
+            # 1. Verificar si está dentro de su turno habitual (incluyendo cruce de medianoche)
             es_dia_laboral = user.dias_laborales.filter(dia_semana=dia_actual).exists()
 
             dentro_de_turno = False
-            if es_dia_laboral and user.inicio_turno and user.fin_turno:
+            if user.inicio_turno and user.fin_turno:
                 if user.inicio_turno <= user.fin_turno:
                     # Turno ordinario diurno (ej. 07:00 a 15:00)
-                    dentro_de_turno = user.inicio_turno <= now_time <= user.fin_turno
+                    dentro_de_turno = es_dia_laboral and (user.inicio_turno <= now_time <= user.fin_turno)
                 else:
                     # Turno que cruza la medianoche (ej. 22:00 a 06:00)
-                    dentro_de_turno = now_time >= user.inicio_turno or now_time <= user.fin_turno
+                    if es_dia_laboral and now_time >= user.inicio_turno:
+                        dentro_de_turno = True
+                    elif now_time <= user.fin_turno:
+                        dia_ayer = (dia_actual - 1) % 7
+                        dentro_de_turno = user.dias_laborales.filter(dia_semana=dia_ayer).exists()
 
             # 2. Si está fuera de su turno regular o no es su día laboral, verificar HabilitacionHoraria activa
             if not dentro_de_turno:
-                tiene_habilitacion = HabilitacionHoraria.objects.filter(
-                    personal=user,
-                    fecha=now_date,
-                    activa=True,
-                    hora_inicio__lte=now_time,
-                    hora_fin__gte=now_time
-                ).exists()
+                fecha_ayer = now_date - timedelta(days=1)
+                tiene_habilitacion = (
+                    HabilitacionHoraria.objects.filter(
+                        personal=user,
+                        fecha=now_date,
+                        activa=True,
+                        hora_inicio__lte=now_time,
+                        hora_fin__gte=now_time
+                    ).exists()
+                    or HabilitacionHoraria.objects.filter(
+                        personal=user,
+                        fecha=fecha_ayer,
+                        activa=True,
+                        hora_inicio__gt=F('hora_fin'),
+                        hora_fin__gte=now_time
+                    ).exists()
+                )
 
                 if not tiene_habilitacion:
                     from app.services.audit_service import AuditService
@@ -160,6 +134,5 @@ class ShiftScheduleRestrictionMiddleware:
 
 
 __all__ = [
-    'JWEDecryptionMiddleware',
     'ShiftScheduleRestrictionMiddleware',
 ]

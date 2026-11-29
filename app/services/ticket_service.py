@@ -147,7 +147,11 @@ class TicketService:
         return ticket
 
     @classmethod
-    def obtener_rendimiento_personal(cls, fecha_consulta: Optional[date] = None) -> Dict[str, Any]:
+    def obtener_rendimiento_personal(
+        cls,
+        fecha_consulta: Optional[date] = None,
+        solicitante: Optional[Personal] = None,
+    ) -> Dict[str, Any]:
         """
         Calcula el rendimiento y carga del personal asistencial para una jornada puntual (00:00 a 23:59).
         - Para Admisión: cuenta tickets emitidos.
@@ -168,7 +172,6 @@ class TicketService:
             .annotate(total=Count('id_ticket'))
         )
 
-        # 2. Conteo de pacientes atendidos por personal de box con cierre 'Finalizado'
         # 2. Conteo de pacientes atendidos y ausentes por personal de box
         ausentes_por_box = dict(
             AsignacionesBox.objects.filter(
@@ -189,8 +192,10 @@ class TicketService:
             .annotate(total=Count('ticket_id', distinct=True))
         )
 
-        # 3. Listado del personal con sus métricas consolidadas
+        # 3. Listado del personal con sus métricas consolidadas (ocultar Admin si solicitante no es Admin)
         personal_qs = Personal.objects.all().order_by('apellidos', 'nombre')
+        if solicitante is not None and getattr(solicitante, 'rol', None) != RolPersonal.ADMIN:
+            personal_qs = personal_qs.exclude(rol=RolPersonal.ADMIN)
         lista_personal: List[Dict[str, Any]] = []
 
         for p in personal_qs:
@@ -291,7 +296,8 @@ class TicketService:
         cls,
         personal_id: int,
         fecha_consulta: Optional[date] = None,
-        tipo: Optional[str] = None
+        tipo: Optional[str] = None,
+        solicitante: Optional[Personal] = None,
     ) -> Dict[str, Any]:
         """
         Retorna el listado de tickets asistenciales vinculados a un integrante del personal.
@@ -302,6 +308,13 @@ class TicketService:
         try:
             personal = Personal.objects.get(id_personal=personal_id)
         except Personal.DoesNotExist:
+            raise ObjectDoesNotExist(f"No se encontró ningún personal con ID {personal_id}.")
+
+        if (
+            solicitante is not None
+            and getattr(solicitante, 'rol', None) != RolPersonal.ADMIN
+            and personal.rol == RolPersonal.ADMIN
+        ):
             raise ObjectDoesNotExist(f"No se encontró ningún personal con ID {personal_id}.")
 
         es_admision = (tipo.lower() == 'admision') if tipo else (personal.rol == RolPersonal.ADMISION)
@@ -324,7 +337,7 @@ class TicketService:
             if inicio_dia and fin_dia:
                 tickets_qs = tickets_qs.filter(fecha_hora_admision__range=(inicio_dia, fin_dia))
 
-            tickets_qs = tickets_qs.order_by('-fecha_hora_admision', '-id_ticket')
+            tickets_qs = tickets_qs.order_by('-fecha_hora_admision', '-id_ticket')[:500]
             tickets = list(tickets_qs)
         else:
             # Técnico / Box: tickets que recibió y extrajo el técnico
@@ -339,7 +352,7 @@ class TicketService:
             # Orden descendente por inicio de atención en box
             ticket_ids_ordenados = list(
                 asignaciones_qs.order_by('-fecha_hora_inicio', '-id')
-                .values_list('ticket_id', flat=True)
+                .values_list('ticket_id', flat=True)[:500]
             )
 
             seen = set()

@@ -2,6 +2,7 @@
 Serializadores DRF para Auditoría Operacional y Geolocalización (SGTP).
 """
 from django.utils import timezone
+import math
 from rest_framework import serializers
 from app.models.audit import EventoAuditoria
 from app.models.user import Personal
@@ -75,8 +76,15 @@ class EventoAuditoriaDetailSerializer(EventoAuditoriaListSerializer):
 
 class ReportarUbicacionSerializer(serializers.Serializer):
     """Payload enviado por el navegador para reportar coordenadas GPS o denegación post-login."""
-    lat = serializers.FloatField(required=False, allow_null=True)
-    lon = serializers.FloatField(required=False, allow_null=True)
-    precision_m = serializers.FloatField(required=False, allow_null=True)
+    lat = serializers.FloatField(required=False, allow_null=True, min_value=-90.0, max_value=90.0)
+    lon = serializers.FloatField(required=False, allow_null=True, min_value=-180.0, max_value=180.0)
+    precision_m = serializers.FloatField(required=False, allow_null=True, min_value=0.0, max_value=1000000.0)
     denegada = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        for campo in ('lat', 'lon', 'precision_m'):
+            val = attrs.get(campo)
+            if val is not None and not math.isfinite(val):
+                raise serializers.ValidationError({campo: 'Debe ser un número finito válido.'})
+        return attrs
 

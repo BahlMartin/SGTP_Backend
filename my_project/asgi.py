@@ -10,18 +10,22 @@ from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.security.websocket import OriginValidator
 from channels.auth import AuthMiddlewareStack
 from app.routing import websocket_urlpatterns
-from app.middlewares.ws_auth import QueryStringAuthMiddleware 
+from app.middlewares.ws_auth import QueryStringAuthMiddleware
 
-# Lista explicita de orígenes permitidos para WebSockets (soporta subdominios comodín con punto)
+# Lista explícita de orígenes exactos permitidos para WebSockets (sin comodines .vercel.app)
+_raw_ws_origins = getattr(settings, 'ALLOWED_WS_ORIGINS', None)
+if not _raw_ws_origins:
+    _env_ws = os.environ.get('ALLOWED_WS_ORIGINS', '')
+    _raw_ws_origins = (
+        [o.strip() for o in _env_ws.split(',') if o.strip()]
+        if _env_ws
+        else list(getattr(settings, 'CORS_ALLOWED_ORIGINS', []))
+    )
+
 ALLOWED_WS_ORIGINS = [
-    "https://sgtp-develop.vercel.app",
-    "https://sgtp-frontend-backend.vercel.app",
-    "https://.vercel.app",
-    ".vercel.app",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
+    origin.strip()
+    for origin in _raw_ws_origins
+    if origin and origin.strip() and origin.strip() not in ('.vercel.app', 'https://.vercel.app', '*.vercel.app')
 ]
 
 

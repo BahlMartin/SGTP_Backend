@@ -68,11 +68,28 @@ class AuditoriaIntegrationTestCase(TestCase):
         )
 
     def test_ip_cliente_cadena_valida_dos_saltos(self):
-        req = self.rf.get('/app/auth/session/', HTTP_X_FORWARDED_FOR='190.12.34.56, 76.76.21.21, 10.0.0.1')
-        ip, cadena, confiable = resolver_ip_cliente(req)
-        self.assertTrue(confiable)
-        self.assertEqual(ip, '76.76.21.21')
-        self.assertIn('190.12.34.56', cadena)
+        with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
+            req = self.rf.get(
+                '/app/auth/session/',
+                HTTP_X_FORWARDED_FOR='190.12.34.56, 76.76.21.21, 10.0.0.1',
+                HTTP_X_SGTP_PROXY_SECRET='test-proxy-secret',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertTrue(confiable)
+            self.assertEqual(ip, '76.76.21.21')
+            self.assertIn('190.12.34.56', cadena)
+
+    def test_ip_cliente_sin_proxy_secret_ignora_xff(self):
+        with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
+            req = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='10.20.30.40',
+                HTTP_X_FORWARDED_FOR='190.12.34.56, 76.76.21.21, 10.0.0.1',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertFalse(confiable)
+            self.assertEqual(ip, '10.20.30.40')
+            self.assertIn('190.12.34.56', cadena)
 
     def test_ip_cliente_acceso_directo_local(self):
         req = self.rf.get('/app/auth/session/', REMOTE_ADDR='127.0.0.1')
@@ -81,10 +98,15 @@ class AuditoriaIntegrationTestCase(TestCase):
         self.assertTrue(confiable)
 
     def test_ip_cliente_un_solo_salto_marca_no_confiable(self):
-        req = self.rf.get('/app/auth/session/', HTTP_X_FORWARDED_FOR='190.12.34.56')
-        ip, cadena, confiable = resolver_ip_cliente(req)
-        self.assertEqual(ip, '190.12.34.56')
-        self.assertFalse(confiable)
+        with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
+            req = self.rf.get(
+                '/app/auth/session/',
+                HTTP_X_FORWARDED_FOR='190.12.34.56',
+                HTTP_X_SGTP_PROXY_SECRET='test-proxy-secret',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertEqual(ip, '190.12.34.56')
+            self.assertFalse(confiable)
 
     def test_sintesis_dispositivo_user_agent(self):
         ua_chrome_win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
