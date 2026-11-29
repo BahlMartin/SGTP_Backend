@@ -7,8 +7,10 @@ import logging
 import re
 import threading
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import close_old_connections
 from django.utils import timezone
 from pywebpush import WebPushException, webpush
@@ -37,6 +39,55 @@ def _normalizar_numero_push(raw: Any) -> str:
     return clean
 
 
+ALLOWED_PUSH_EXACT_HOSTS = frozenset({
+    'fcm.googleapis.com',
+    'android.googleapis.com',
+    'updates.push.services.mozilla.com',
+    'push.services.mozilla.com',
+    'web.push.apple.com',
+})
+
+ALLOWED_PUSH_SUFFIX_HOSTS = (
+    'push.services.mozilla.com',
+    'notify.windows.com',
+    'push.apple.com',
+    'fcm.googleapis.com',
+)
+
+
+def validar_endpoint_push(endpoint: str) -> str:
+    """
+    Valida que el endpoint Web Push sea HTTPS, sin credenciales ni puertos arbitrarios
+    y pertenezca a la allowlist oficial de servicios Push (mitigación SSRF).
+    """
+    clean = str(endpoint or '').strip()
+    if not clean or len(clean) > 2048:
+        raise ValidationError('Endpoint Web Push ausente o demasiado extenso.')
+
+    parsed = urlparse(clean)
+    if parsed.scheme != 'https':
+        raise ValidationError('El endpoint Web Push debe utilizar esquema HTTPS.')
+    if parsed.username or parsed.password:
+        raise ValidationError('El endpoint Web Push no debe contener credenciales en la URL.')
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValidationError('Puerto inválido en endpoint Web Push.') from exc
+    if port not in (None, 443):
+        raise ValidationError('El endpoint Web Push solo permite puerto estándar 443.')
+
+    host = (parsed.hostname or '').strip('.').lower()
+    if not host:
+        raise ValidationError('Host inválido en endpoint Web Push.')
+
+    if host in ALLOWED_PUSH_EXACT_HOSTS or any(
+        host == suffix or host.endswith(f'.{suffix}') for suffix in ALLOWED_PUSH_SUFFIX_HOSTS
+    ):
+        return clean
+
+    raise ValidationError('Host de endpoint Web Push no permitido.')
+
+
 class PushService:
     """
     Gestiona suscripciones Web Push anónimas por fecha/turno y envía alertas
@@ -44,6 +95,7 @@ class PushService:
     """
 
     TIMEOUT_SECONDS = 3
+    MAX_SUSCRIPCIONES_POR_TURNO = 15
 
     @classmethod
     def esta_habilitado(cls) -> bool:
@@ -68,10 +120,28 @@ class PushService:
         hoy = timezone.localdate()
         cls.limpiar_suscripciones_antiguas(hoy)
 
+        endpoint_valido = validar_endpoint_push(endpoint)
         numero_norm = _normalizar_numero_push(numero_llamado)
+
+        ya_existe = SuscripcionPushTurno.objects.filter(
+            fecha=hoy,
+            endpoint=endpoint_valido,
+            numero_llamado=numero_norm,
+        ).exists()
+        if not ya_existe:
+            total_turno = SuscripcionPushTurno.objects.filter(
+                fecha=hoy,
+                numero_llamado=numero_norm,
+                activa=True,
+            ).count()
+            if total_turno >= cls.MAX_SUSCRIPCIONES_POR_TURNO:
+                raise ValidationError(
+                    'Se alcanzó el límite máximo de suscripciones push para este turno.'
+                )
+
         sub, _ = SuscripcionPushTurno.objects.update_or_create(
             fecha=hoy,
-            endpoint=endpoint.strip(),
+            endpoint=endpoint_valido,
             numero_llamado=numero_norm,
             defaults={
                 'p256dh': p256dh.strip(),
@@ -147,8 +217,14 @@ class PushService:
         vapid_private_key: str,
         vapid_claims: Dict[str, str],
     ) -> None:
+        try:
+            endpoint_valido = validar_endpoint_push(sub.get('endpoint', ''))
+        except ValidationError as exc:
+            logger.warning(f"Suscripción WebPush bloqueada por SSRF guard (id={sub.get('id')}): {exc}")
+            return
+
         subscription_info = {
-            'endpoint': sub['endpoint'],
+            'endpoint': endpoint_valido,
             'keys': {
                 'p256dh': sub['p256dh'],
                 'auth': sub['auth'],
@@ -236,4 +312,4 @@ class PushService:
         thread.start()
 
 
-__all__ = ['PushService']
+__all__ = ['PushService', 'validar_endpoint_push']

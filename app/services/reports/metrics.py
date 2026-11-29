@@ -446,6 +446,57 @@ class ReportMetricsService:
                 if total_estudios > 0 else 0.0
             )
 
+        # Desglose de estudios realizados (solo tickets FINALIZADO) para dashboard de Secretaría
+        estudios_realizados_qs = estudios_validos_qs.filter(ticket__estado=EstadoTicket.FINALIZADO)
+        secciones_realizadas_raw = (
+            estudios_realizados_qs.values('estudio__seccion')
+            .annotate(total_estudios=Count('id'))
+            .order_by('-total_estudios')
+        )
+        resumen_estudios_realizados_por_seccion = []
+        for item in secciones_realizadas_raw:
+            sec_raw = item['estudio__seccion'] or Seccion.VARIOS
+            resumen_estudios_realizados_por_seccion.append({
+                'seccion_key': sec_raw,
+                'nombre_seccion': mapa_secciones.get(sec_raw, str(sec_raw).title()),
+                'total_estudios': item['total_estudios'],
+            })
+
+        muestras_realizadas_raw = (
+            estudios_realizados_qs.values('estudio__tipo_muestra')
+            .annotate(total_estudios=Count('id'))
+        )
+        muestra_counts = {
+            'sangre': 0,
+            'orina': 0,
+            'materia fecal': 0,
+            'otros': 0,
+        }
+        tipos_sangre = {
+            TipoMuestra.EDTA,
+            TipoMuestra.CITRATO,
+            TipoMuestra.SUERO,
+            TipoMuestra.JERINGA,
+            TipoMuestra.SANGRE,
+        }
+        for item in muestras_realizadas_raw:
+            tm = str(item['estudio__tipo_muestra'] or '').strip().lower()
+            if tm in tipos_sangre or tm == 'sangre':
+                muestra_counts['sangre'] += item['total_estudios']
+            elif tm == TipoMuestra.ORINA or tm == 'orina':
+                muestra_counts['orina'] += item['total_estudios']
+            elif tm == TipoMuestra.MATERIA_FECAL or tm == 'materia fecal':
+                muestra_counts['materia fecal'] += item['total_estudios']
+            else:
+                muestra_counts['otros'] += item['total_estudios']
+
+        resumen_estudios_realizados_por_muestra = [
+            {'muestra_key': 'sangre', 'nombre_muestra': 'Sangre', 'total_estudios': muestra_counts['sangre']},
+            {'muestra_key': 'orina', 'nombre_muestra': 'Orina', 'total_estudios': muestra_counts['orina']},
+            {'muestra_key': 'materia fecal', 'nombre_muestra': 'Materia fecal', 'total_estudios': muestra_counts['materia fecal']},
+            {'muestra_key': 'otros', 'nombre_muestra': 'Otros', 'total_estudios': muestra_counts['otros']},
+        ]
+
         # ==============================================================================
         # 6. LOGÍSTICA DE INSUMOS Y TUBOS POR TIPO DE MUESTRA
         # ==============================================================================
@@ -548,6 +599,8 @@ class ReportMetricsService:
             # Estudios por sección y detalle completo
             'total_estudios': total_estudios,
             'resumen_secciones': resumen_secciones,
+            'resumen_estudios_realizados_por_seccion': resumen_estudios_realizados_por_seccion,
+            'resumen_estudios_realizados_por_muestra': resumen_estudios_realizados_por_muestra,
             # Insumos y tubos
             'insumos_tubos': insumos_tubos,
             # Auditoría de Box

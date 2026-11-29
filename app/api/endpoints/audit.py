@@ -33,6 +33,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 
 from drf_spectacular.utils import extend_schema, OpenApiParameter
+from app.services.reports.excel import sanear_celda
 
 
 
@@ -484,7 +485,7 @@ class ExportarAuditoriaExcelView(APIView):
 
             ]
 
-            ws.append(row_data)
+            ws.append([sanear_celda(v) for v in row_data])
 
 
 
@@ -521,6 +522,16 @@ class ExportarAuditoriaExcelView(APIView):
         output.seek(0)
 
 
+
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.REPORTE_EXPORTADO,
+            categoria=CategoriaAuditoria.GESTION,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f'Exportación Excel de auditoría ({len(eventos)} eventos)',
+            metadata={'formato': 'Excel', 'modulo': 'auditoria', 'total_eventos': len(eventos)},
+            request=request,
+        )
 
         timestamp_str = timezone.localdate().strftime('%Y-%m-%d')
 

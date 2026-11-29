@@ -4,9 +4,12 @@ Consulta Pública QR (/mi-turno), Suscripciones Web Push (ZERO PHI),
 Síntesis TTS (edge-tts) y Configuración/Seguridad por Jefatura.
 """
 import logging
+import re
+import uuid
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import HttpResponse
 from django.urls import path
+from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
@@ -15,34 +18,26 @@ from rest_framework.views import APIView
 
 from app.core.permissions import IsJefaRole
 from app.models.monitor import ConfiguracionMonitores
-from app.models.ticket import Ticket
+from app.models.ticket import EstadoTicket, Ticket
 from app.services.monitor_service import MonitorService
-from app.services.push_service import PushService
+from app.services.push_service import PushService, validar_endpoint_push
 from app.services.tts_service import TTSService
 
 logger = logging.getLogger('app.api.monitors')
 
 
 def _extraer_token_monitor(request: Request) -> str:
+    # Solo se acepta el token en cabecera HTTP (nunca ?token= en query string para evitar fugas en logs/Referer)
     header_token = request.headers.get('X-Monitor-Token') or request.META.get('HTTP_X_MONITOR_TOKEN', '')
-    if header_token:
-        return str(header_token).strip()
-    query_token = request.query_params.get('monitor_token') or request.query_params.get('token') or ''
-    return str(query_token).strip()
+    return str(header_token).strip()
+
+
+def _extraer_token_totem(request: Request) -> str:
+    header_token = request.headers.get('X-Totem-Token') or request.META.get('HTTP_X_TOTEM_TOKEN', '')
+    return str(header_token).strip()
 
 
 def _validar_acceso_monitor_box(request: Request) -> Response | None:
-    config = ConfiguracionMonitores.get_solo()
-    if config.monitor_box_bloqueado:
-        return Response(
-            {
-                'error': 'MONITOR_BOX_LOCKED',
-                'detail': 'Monitor de Box bloqueado. Solicite restitución a Jefatura.',
-                'bloqueado': True,
-            },
-            status=status.HTTP_423_LOCKED,
-        )
-
     token = _extraer_token_monitor(request)
     if not MonitorService.validar_token_monitor_box(token):
         return Response(
@@ -89,7 +84,12 @@ class PushSuscribirSerializer(serializers.Serializer):
                 'Se requiere subscription.{endpoint, keys.{p256dh, auth}} válido.'
             )
 
-        attrs['_endpoint'] = endpoint
+        try:
+            endpoint_valido = validar_endpoint_push(endpoint)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'endpoint': list(exc.messages)})
+
+        attrs['_endpoint'] = endpoint_valido
         attrs['_p256dh'] = p256dh
         attrs['_auth'] = auth
         return attrs
@@ -138,6 +138,7 @@ class PushSuscribirView(APIView):
     """Registra una suscripción Web Push anónima por fecha y número de llamado."""
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = 'push'
 
     def post(self, request: Request) -> Response:
         serializer = PushSuscribirSerializer(data=request.data)
@@ -149,12 +150,18 @@ class PushSuscribirView(APIView):
         if not numero_norm:
             return Response({'error': 'Número de llamado inválido.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        sub = PushService.suscribir(
-            numero_llamado=numero_norm,
-            endpoint=serializer.validated_data['_endpoint'],
-            p256dh=serializer.validated_data['_p256dh'],
-            auth=serializer.validated_data['_auth'],
-        )
+        try:
+            sub = PushService.suscribir(
+                numero_llamado=numero_norm,
+                endpoint=serializer.validated_data['_endpoint'],
+                p256dh=serializer.validated_data['_p256dh'],
+                auth=serializer.validated_data['_auth'],
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {'error': exc.messages[0] if exc.messages else str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         return Response(
             {
                 'ok': True,
@@ -171,6 +178,7 @@ class PushDesuscribirView(APIView):
     """Desactiva una suscripción Web Push para el día de hoy."""
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = 'push'
 
     def post(self, request: Request) -> Response:
         serializer = PushDesuscribirSerializer(data=request.data)
@@ -189,16 +197,17 @@ class BoxMonitorAccessStatusView(APIView):
     authentication_classes = []
 
     def get(self, request: Request) -> Response:
-        data = MonitorService.obtener_estado_acceso_box()
+        data = MonitorService.obtener_estado_acceso_box(request=request)
         token = _extraer_token_monitor(request)
         data['token_valido'] = MonitorService.validar_token_monitor_box(token) if token else False
         return Response(data, status=status.HTTP_200_OK)
 
 
 class BoxMonitorUnlockView(APIView):
-    """Valida la clave del Monitor de Box, emite token versionado o bloquea tras 3 fallos."""
+    """Valida la clave del Monitor de Box, emite token versionado o bloquea IP en caché tras 5 fallos."""
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = 'unlock_pantalla'
 
     def post(self, request: Request) -> Response:
         serializer = BoxUnlockSerializer(data=request.data)
@@ -206,6 +215,33 @@ class BoxMonitorUnlockView(APIView):
         clave = serializer.validated_data.get('clave') or serializer.validated_data.get('passcode') or ''
 
         http_status, payload = MonitorService.verificar_clave_box(clave, request=request)
+        return Response(payload, status=http_status)
+
+
+class TotemAccessStatusView(APIView):
+    """Estado de bloqueo por IP y configuración de acceso del Tótem de autoservicio."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request: Request) -> Response:
+        data = MonitorService.obtener_estado_acceso_totem(request=request)
+        token = _extraer_token_totem(request)
+        data['token_valido'] = MonitorService.validar_token_totem(token) if token else False
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class TotemUnlockView(APIView):
+    """Valida la clave del Tótem, emite token de dispositivo firmado o bloquea IP en caché tras 5 fallos."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_scope = 'unlock_pantalla'
+
+    def post(self, request: Request) -> Response:
+        serializer = BoxUnlockSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        clave = serializer.validated_data.get('clave') or serializer.validated_data.get('passcode') or ''
+
+        http_status, payload = MonitorService.verificar_clave_totem(clave, request=request)
         return Response(payload, status=http_status)
 
 
@@ -225,6 +261,7 @@ class TtsAdmisionView(APIView):
     """Retorna MP3 edge-tts para el Monitor de Admisión (ZERO PHI)."""
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = 'tts'
 
     def get(self, request: Request) -> HttpResponse:
         turno_raw = request.query_params.get('turno', '').strip()
@@ -237,6 +274,11 @@ class TtsAdmisionView(APIView):
             intento = 1
 
         numero_norm = MonitorService.normalizar_numero_llamado(turno_raw)
+        if not re.fullmatch(r'^(Ext|G|Med|Csl)-\d{2,3}$', numero_norm):
+            return Response(
+                {'error': 'Formato de turno inválido.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
             audio = TTSService.generar_audio_admision(numero_llamado=numero_norm, intentos=intento)
             resp = HttpResponse(audio, content_type='audio/mpeg')
@@ -251,9 +293,18 @@ class TtsAdmisionView(APIView):
 
 
 class TtsBoxView(APIView):
-    """Retorna MP3 edge-tts para el Monitor de Box; protegido con X-Monitor-Token."""
+    """
+    Retorna MP3 edge-tts para el Monitor de Box; protegido con X-Monitor-Token.
+
+    ADVERTENCIA DE PRIVACIDAD / PHI (Decisión Q2):
+    Este endpoint envía el nombre completo del paciente (`paciente_display`) a
+    Microsoft vía `edge-tts`. Se mantiene temporalmente por restricción de RAM;
+    como mejora futura debe migrarse a Piper TTS local (`es_AR-daniela-high`)
+    al contar con >= 1 GB RAM o servidor local.
+    """
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = 'tts'
 
     def get(self, request: Request) -> HttpResponse:
         auth_err = _validar_acceso_monitor_box(request)
@@ -263,6 +314,10 @@ class TtsBoxView(APIView):
         ticket_id = request.query_params.get('ticket_id', '').strip()
         if not ticket_id:
             return Response({'error': 'Parámetro ?ticket_id= obligatorio.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            uuid.UUID(ticket_id)
+        except ValueError:
+            return Response({'error': 'Parámetro ?ticket_id= debe ser un UUID válido.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             intento = int(request.query_params.get('intento', 1) or 1)
@@ -277,6 +332,11 @@ class TtsBoxView(APIView):
         )
         if not ticket:
             return Response({'error': 'Ticket no encontrado.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if timezone.localdate(ticket.fecha_hora_admision) != timezone.localdate():
+            return Response({'error': 'El ticket no pertenece a la jornada actual.'}, status=status.HTTP_400_BAD_REQUEST)
+        if ticket.estado != EstadoTicket.EN_ATENCION:
+            return Response({'error': 'El ticket no se encuentra en atención.'}, status=status.HTTP_400_BAD_REQUEST)
 
         box_numero = MonitorService.resolver_box_numero(ticket)
         if box_numero is None:
@@ -311,6 +371,7 @@ class TtsBoxView(APIView):
 class TtsPreviewView(APIView):
     """Previsualización de voz TTS para configuración en Jefatura."""
     permission_classes = [IsAuthenticated, IsJefaRole]
+    throttle_scope = 'tts'
 
     def get(self, request: Request) -> HttpResponse:
         canal = request.query_params.get('canal', 'admision')
@@ -389,6 +450,8 @@ urlpatterns = [
     path('box/estado-acceso/', BoxMonitorAccessStatusView.as_view(), name='box-estado-acceso'),
     path('box/desbloquear-pantalla/', BoxMonitorUnlockView.as_view(), name='box-desbloquear-pantalla'),
     path('box/snapshot/', BoxMonitorSnapshotView.as_view(), name='box-snapshot'),
+    path('totem/estado-acceso/', TotemAccessStatusView.as_view(), name='totem-estado-acceso'),
+    path('totem/desbloquear/', TotemUnlockView.as_view(), name='totem-desbloquear'),
     path('tts/admision/', TtsAdmisionView.as_view(), name='tts-admision'),
     path('tts/box/', TtsBoxView.as_view(), name='tts-box'),
     path('tts/preview/', TtsPreviewView.as_view(), name='tts-preview'),

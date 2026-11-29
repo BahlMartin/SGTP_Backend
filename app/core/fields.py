@@ -95,7 +95,54 @@ class FernetEncryptedCharField(models.CharField):
             return ciphertext
 
 
+class FernetEncryptedTextField(models.TextField):
+    """
+    Campo TextField que encripta de forma transparente antes de escribir en la BD
+    y desencripta automáticamente al leer (tolerante a lectura legacy en texto plano).
+    """
+
+    description = "Campo TextField con Field-Level Encryption transparente mediante Fernet"
+
+    def get_internal_type(self) -> str:
+        return "TextField"
+
+    def from_db_value(
+        self, value: Optional[str], expression: Any, connection: Any
+    ) -> Optional[str]:
+        if value is None or value == "":
+            return value
+        return self._decrypt(value)
+
+    def to_python(self, value: Optional[str]) -> Optional[str]:
+        if value is None or value == "":
+            return value
+        return self._decrypt(value)
+
+    def get_prep_value(self, value: Optional[str]) -> Optional[str]:
+        value = super().get_prep_value(value)
+        if value is None or value == "":
+            return value
+        return self._encrypt(str(value))
+
+    def _encrypt(self, plaintext: str) -> str:
+        try:
+            cipher = get_fernet_cipher()
+            token = cipher.encrypt(plaintext.encode('utf-8'))
+            return token.decode('utf-8')
+        except Exception as e:
+            raise ValueError(f"Error al cifrar campo FLE: {e}") from e
+
+    def _decrypt(self, ciphertext: str) -> str:
+        try:
+            cipher = get_fernet_cipher()
+            decrypted_bytes = cipher.decrypt(ciphertext.encode('utf-8'))
+            return decrypted_bytes.decode('utf-8')
+        except (InvalidToken, Exception):
+            return ciphertext
+
+
 __all__ = [
     'get_fernet_cipher',
     'FernetEncryptedCharField',
+    'FernetEncryptedTextField',
 ]

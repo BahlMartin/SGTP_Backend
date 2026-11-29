@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 from django.db.models import CharField
 from django.db.models.functions import Cast
 from rest_framework.exceptions import ValidationError
-from app.models.patient import Paciente
+from app.models.patient import Paciente, calcular_hmac_afiliado
 
 
 class PatientService:
@@ -97,20 +97,22 @@ class PatientService:
                     )
                 })
 
-        # Regla 2: Número de afiliado duplicado en otro paciente (distinto DNI)
-        otros_pacientes = Paciente.objects.filter(is_deleted=False).exclude(dni=dni)
+        # Regla 2: Número de afiliado duplicado en otro paciente (distinto DNI) mediante índice ciego HMAC
+        hmac_afiliado = calcular_hmac_afiliado(afiliado_ingresado)
+        otros_pacientes = Paciente.objects.filter(
+            is_deleted=False,
+            num_obra_social_hmac=hmac_afiliado,
+        ).exclude(dni=dni)
         if exclude_paciente_id:
             otros_pacientes = otros_pacientes.exclude(id_paciente=exclude_paciente_id)
 
-        for otro in otros_pacientes.only('id_paciente', 'dni', 'nombre', 'apellidos', 'num_obra_social'):
-            otro_afiliado = cls.normalizar_num_afiliado(otro.num_obra_social)
-            if otro_afiliado and otro_afiliado.lower() == afiliado_ingresado.lower():
-                raise ValidationError({
-                    field_error_key: (
-                        f"Datos inválidos: El número de afiliado '{afiliado_ingresado}' ya se encuentra "
-                        f"registrado para otro paciente (DNI {otro.dni} - {otro.apellidos}, {otro.nombre})."
-                    )
-                })
+        if otros_pacientes.exists():
+            raise ValidationError({
+                field_error_key: (
+                    "Datos inválidos: El número de afiliado ingresado ya se encuentra "
+                    "registrado para otro paciente."
+                )
+            })
 
     @classmethod
     def buscar_pacientes(
@@ -173,27 +175,27 @@ class PatientService:
                         tier = 4
                     registrar_candidato(p_id, p_dni, tier)
 
-        # 2. Si scope == 'all', escanear num_obra_social (Fernet FLE)
+        # 2. Si scope == 'all', buscar por índice ciego HMAC (exact=True) o escaneo FLE parcial (exact=False)
         if scope_norm == 'all':
-            q_raw_lower = q_raw.lower()
-            q_norm_lower = cls.normalizar_num_afiliado(q_raw).lower()
-            q_compact = re.sub(r'[^a-z0-9]', '', q_raw_lower)
+            if exact:
+                hmac_busqueda = calcular_hmac_afiliado(q_raw)
+                if hmac_busqueda:
+                    for p_id, p_dni in Paciente.objects.filter(
+                        is_deleted=False,
+                        num_obra_social_hmac=hmac_busqueda,
+                    ).values_list('id_paciente', 'dni')[:limit_val]:
+                        registrar_candidato(p_id, p_dni, 1)
+            else:
+                q_raw_lower = q_raw.lower()
+                q_norm_lower = cls.normalizar_num_afiliado(q_raw).lower()
+                q_compact = re.sub(r'[^a-z0-9]', '', q_raw_lower)
 
-            for p in Paciente.objects.filter(is_deleted=False).only('id_paciente', 'dni', 'num_obra_social'):
-                afiliado_norm = cls.normalizar_num_afiliado(p.num_obra_social).lower()
-                if not afiliado_norm:
-                    continue
-                afiliado_compact = re.sub(r'[^a-z0-9]', '', afiliado_norm)
+                for p in Paciente.objects.filter(is_deleted=False).only('id_paciente', 'dni', 'num_obra_social'):
+                    afiliado_norm = cls.normalizar_num_afiliado(p.num_obra_social).lower()
+                    if not afiliado_norm:
+                        continue
+                    afiliado_compact = re.sub(r'[^a-z0-9]', '', afiliado_norm)
 
-                if exact:
-                    es_match = (
-                        afiliado_norm == q_raw_lower
-                        or afiliado_norm == q_norm_lower
-                        or (bool(q_compact) and afiliado_compact == q_compact)
-                    )
-                    if es_match:
-                        registrar_candidato(p.id_paciente, p.dni, 1)
-                else:
                     if (
                         afiliado_norm == q_raw_lower
                         or afiliado_norm == q_norm_lower

@@ -79,7 +79,7 @@ class TriageService:
         6. Actualiza estados de Box y Ticket a 'En Atencion' y crea el registro en AsignacionesBox.
         """
         try:
-            box = Box.objects.select_for_update().get(pk=box_id, activo=True)
+            box = Box.objects.select_for_update().select_related('personal_actual').get(pk=box_id, activo=True)
         except Box.DoesNotExist:
             raise ValidationError(f"El Box con ID {box_id} no existe o se encuentra inactivo.")
 
@@ -91,6 +91,34 @@ class TriageService:
         if box.estado == EstadoBox.EN_ATENCION:
             raise ValidationError(
                 f"El Box {box.numero} ya se encuentra en atención. Debe finalizar la atención actual antes de llamar."
+            )
+
+        es_jefa_o_admin = (
+            getattr(personal, 'rol', None) in [RolPersonal.JEFA, RolPersonal.ADMIN]
+            or getattr(personal, 'is_superuser', False)
+        )
+        if (
+            not es_jefa_o_admin
+            and box.personal_actual_id is not None
+            and box.personal_actual_id != personal.pk
+            and getattr(box.personal_actual, 'activo', True)
+        ):
+            raise PermissionDenied(
+                f"El Box {box.numero} está asignado a otro técnico activo. "
+                "Solo el profesional a cargo o la Jefa de Laboratorio pueden llamar desde este box."
+            )
+
+        tiene_otra_atencion = (
+            Box.objects.filter(personal_actual=personal, estado=EstadoBox.EN_ATENCION)
+            .exclude(pk=box.pk)
+            .exists()
+            or AsignacionesBox.objects.filter(personal=personal, fecha_hora_final__isnull=True)
+            .exclude(box=box)
+            .exists()
+        )
+        if tiene_otra_atencion:
+            raise ValidationError(
+                "Tiene una atención abierta sin cerrar en otro Box. Finalícela antes de llamar a otro paciente."
             )
 
         ticket_seleccionado: Optional[Ticket] = None
@@ -331,6 +359,16 @@ class TriageService:
             box = Box.objects.select_for_update().get(pk=box_id)
         except Box.DoesNotExist:
             raise ValidationError(f"Box {box_id} no encontrado.")
+
+        es_jefa_o_admin = (
+            getattr(personal, 'rol', None) in [RolPersonal.JEFA, RolPersonal.ADMIN]
+            or getattr(personal, 'is_superuser', False)
+        )
+        if not es_jefa_o_admin and box.personal_actual_id != personal.pk:
+            raise PermissionDenied(
+                f"No está autorizado a cerrar la atención del Box {box.numero}. "
+                "Solo el profesional a cargo o la Jefa de Laboratorio pueden realizar esta acción."
+            )
 
         # Buscar la última asignación abierta del box
         asignacion = (

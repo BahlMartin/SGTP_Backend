@@ -27,6 +27,13 @@ class TTSService:
     """
     Genera audio MP3 en español para los monitores de Admisión y Box
     usando edge-tts con timeout estricto de 4s y caché LRU acotada (~4 MB RAM).
+
+    ADVERTENCIA DE PRIVACIDAD / PHI (Decisión Q2):
+    Actualmente `generar_audio_box` / `construir_texto_box` envía el nombre completo
+    del paciente (`paciente_display`, PHI) al servicio externo de Microsoft vía `edge-tts`.
+    Mejora futura obligatoria al disponer de >= 1 GB RAM o servidor local dedicado:
+    migrar la síntesis de voz a Piper TTS local (modelo `es_AR-daniela-high`) para
+    eliminar por completo la transmisión de PHI a terceros.
     """
 
     ALLOWED_VOICES: List[str] = [

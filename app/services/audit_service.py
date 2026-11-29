@@ -64,6 +64,14 @@ def _obtener_geoip_reader():
         return None
 
 
+def enmascarar_dni(dni_raw: Any) -> str:
+    """Enmascara un DNI dejando visibles solo prefijo y sufijo (XX.***.XXX)."""
+    dni_str = "".join(filter(str.isdigit, str(dni_raw or '').strip()))
+    if len(dni_str) >= 5:
+        return f"{dni_str[:2]}.***.{dni_str[-3:]}"
+    return "***" if dni_str else "—"
+
+
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Calcula la distancia geodésica en kilómetros entre dos coordenadas usando la fórmula de Haversine."""
     r = 6371.0  # Radio medio de la Tierra en km
@@ -394,7 +402,15 @@ class AuditService:
             return EventoAuditoria.objects.all()
 
         if usuario.rol == RolPersonal.JEFA:
-            return EventoAuditoria.objects.exclude(rol_usuario=RolPersonal.ADMIN)
+            admin_emails = list(
+                Personal.objects.filter(rol=RolPersonal.ADMIN).values_list('email', flat=True)
+            )
+            qs = EventoAuditoria.objects.exclude(
+                Q(rol_usuario=RolPersonal.ADMIN) | Q(usuario__rol=RolPersonal.ADMIN)
+            )
+            if admin_emails:
+                qs = qs.exclude(email_intentado__in=admin_emails)
+            return qs
 
         return EventoAuditoria.objects.none()
 

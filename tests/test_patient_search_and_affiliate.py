@@ -35,6 +35,14 @@ class PatientSearchAndAffiliateTestCase(TestCase):
             dni=20333444,
             rol=RolPersonal.SECRETARIA,
         )
+        self.jefa_user = Personal.objects.create_user(
+            email='jefa_search@hospital.local',
+            password='Password123!',
+            nombre='Elena',
+            apellidos='Gomez',
+            dni=20555666,
+            rol=RolPersonal.JEFA,
+        )
 
         self.p1 = Paciente.objects.create(
             dni=43889635,
@@ -181,7 +189,12 @@ class PatientSearchAndAffiliateTestCase(TestCase):
         self.assertEqual(resp_empty.data['results'], [])
 
     def test_buscar_get_scope_dni_vs_all_y_exact(self):
+        # Secretaria NO tiene acceso a /patients/buscar/ (Matriz Q4)
         self.client.force_authenticate(user=self.secretaria_user)
+        resp_sec = self.client.get('/app/patients/buscar/', {'q': '34567', 'scope': 'dni'})
+        self.assertEqual(resp_sec.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admision_user)
 
         # scope=dni NO busca en num_obra_social
         resp_dni_only = self.client.get('/app/patients/buscar/', {'q': '34567', 'scope': 'dni'})
@@ -227,14 +240,19 @@ class PatientSearchAndAffiliateTestCase(TestCase):
         self.assertIn(30123456, dnis_short)        # p3 ('34567-10') incluido como prefijo
 
     def test_list_con_parametro_search_y_legacy_buscar_por_dni(self):
+        # Listado general GET /app/patients/ reservado a Jefa/Admin
         self.client.force_authenticate(user=self.admision_user)
+        resp_adm_list = self.client.get('/app/patients/', {'search': '3456700'})
+        self.assertEqual(resp_adm_list.status_code, status.HTTP_403_FORBIDDEN)
 
+        self.client.force_authenticate(user=self.jefa_user)
         resp_list = self.client.get('/app/patients/', {'search': '3456700'})
         self.assertEqual(resp_list.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_list.data['count'], 1)
         self.assertEqual(resp_list.data['results'][0]['dni'], 43889635)
 
-        # Legacy POST /buscar-por-dni/ sigue funcionando
+        # Legacy POST /buscar-por-dni/ sigue funcionando para Admisión
+        self.client.force_authenticate(user=self.admision_user)
         resp_legacy_ok = self.client.post('/app/patients/buscar-por-dni/', {'dni': 43889635}, format='json')
         self.assertEqual(resp_legacy_ok.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_legacy_ok.data['dni'], 43889635)

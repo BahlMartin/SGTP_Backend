@@ -9,6 +9,7 @@ from channels.testing import WebsocketCommunicator
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.management import call_command
 from django.db import connection
@@ -131,6 +132,7 @@ class TestMonitorServicesAndHelpers(TestCase):
 
 class TestRecallsAndMonitorsAPI(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         self.jefa = _crear_personal('jefa.mon@hospital.local', RolPersonal.JEFA, 20000001, 'Laura', 'Jefa')
         self.tecnico = _crear_personal('box.mon@hospital.local', RolPersonal.BOX, 20000002, 'Carlos', 'Tecnico')
@@ -162,6 +164,7 @@ class TestRecallsAndMonitorsAPI(TestCase):
 
     def test_reception_recall_flow_cooldown_and_max_limit(self):
         turno = ReceptionService.emitir_turno('33445566', 'Ext')
+        self.client.force_authenticate(user=self.admision)
         # Rellamar en Pendiente debe fallar (400)
         resp_pend = self.client.post(f'/app/turnos-recepcion/{turno.id}/rellamar/')
         self.assertEqual(resp_pend.status_code, status.HTTP_400_BAD_REQUEST)
@@ -259,7 +262,7 @@ class TestRecallsAndMonitorsAPI(TestCase):
 
     def test_passcode_lockout_jefa_unlock_and_token_revocation(self):
         # Sin clave configurada -> 400
-        resp_no_cfg = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '1234'}, format='json')
+        resp_no_cfg = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '12345678'}, format='json')
         self.assertEqual(resp_no_cfg.status_code, status.HTTP_400_BAD_REQUEST)
 
         # Staff no Jefa no puede configurar ni restituir
@@ -267,16 +270,19 @@ class TestRecallsAndMonitorsAPI(TestCase):
         self.assertEqual(self.client.get('/app/monitores/admin/config/').status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(self.client.post('/app/monitores/admin/restituir-box/').status_code, status.HTTP_403_FORBIDDEN)
 
-        # Jefa define clave inválida (<4 chars) -> 400
+        # Jefa define clave inválida (<8 chars) -> 400 (para Monitor Box y para Tótem)
         self.client.force_authenticate(user=self.jefa)
-        resp_short = self.client.patch('/app/monitores/admin/config/', {'nueva_clave_box': '12'}, format='json')
-        self.assertEqual(resp_short.status_code, status.HTTP_400_BAD_REQUEST)
+        resp_short_box = self.client.patch('/app/monitores/admin/config/', {'nueva_clave_box': '1234567'}, format='json')
+        self.assertEqual(resp_short_box.status_code, status.HTTP_400_BAD_REQUEST)
+        resp_short_totem = self.client.patch('/app/monitores/admin/config/', {'nueva_clave_totem': '1234567'}, format='json')
+        self.assertEqual(resp_short_totem.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Jefa define clave válida y formato de nombre
+        # Jefa define claves válidas (>=8 chars) y formato de nombre
         resp_set = self.client.patch(
             '/app/monitores/admin/config/',
             {
-                'nueva_clave_box': '9876',
+                'nueva_clave_box': '98765432',
+                'nueva_clave_totem': 'Totem2026!',
                 'formato_nombre_box': FormatoNombreBox.NOMBRE_INICIAL,
                 'voz_admision': 'es-MX-DaliaNeural',
                 'velocidad_voz': 1.05,
@@ -285,43 +291,96 @@ class TestRecallsAndMonitorsAPI(TestCase):
         )
         self.assertEqual(resp_set.status_code, status.HTTP_200_OK)
         self.assertTrue(resp_set.data['clave_configurada'])
+        self.assertTrue(resp_set.data['clave_totem_configurada'])
 
-        # 3 intentos fallidos -> 401, 401, 423
+        # Obtener token válido antes del lockout desde IP legítima del hospital
         self.client.force_authenticate(user=None)
-        r1 = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '0000'}, format='json')
-        self.assertEqual(r1.status_code, status.HTTP_401_UNAUTHORIZED)
-        self.assertEqual(r1.data['intentos_restantes'], 2)
+        r_ok = self.client.post(
+            '/app/monitores/box/desbloquear-pantalla/',
+            {'clave': '98765432'},
+            format='json',
+            REMOTE_ADDR='10.0.0.10',
+        )
+        self.assertEqual(r_ok.status_code, status.HTTP_200_OK)
+        token_v1 = r_ok.data['token']
 
-        r2 = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '1111'}, format='json')
-        self.assertEqual(r2.status_code, status.HTTP_401_UNAUTHORIZED)
-        self.assertEqual(r2.data['intentos_restantes'], 1)
-
-        with patch('app.services.monitor_service.emitir_evento_ws') as mock_ws:
-            with self.captureOnCommitCallbacks(execute=True):
-                r3 = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '2222'}, format='json')
-            self.assertEqual(r3.status_code, status.HTTP_423_LOCKED)
-            self.assertTrue(r3.data['bloqueado'])
-            mock_ws.assert_any_call(
-                'sgtp_monitor_operativo',
-                'MONITOR_BOX_BLOQUEADO',
-                {
-                    'bloqueado': True,
-                    'intentos_fallidos_box': 3,
-                    'bloqueado_en': r3.data['bloqueado_en'],
-                    'ultima_ip_fallo': '127.0.0.1',
-                },
+        # 5 intentos fallidos desde IP atacante 10.0.0.99 -> 401 x4, luego 423 en el 5to
+        for idx in range(4):
+            r_fail = self.client.post(
+                '/app/monitores/box/desbloquear-pantalla/',
+                {'clave': f'wrong00{idx}'},
+                format='json',
+                REMOTE_ADDR='10.0.0.99',
             )
+            self.assertEqual(r_fail.status_code, status.HTTP_401_UNAUTHORIZED)
 
+        with self.captureOnCommitCallbacks(execute=True):
+            r5 = self.client.post(
+                '/app/monitores/box/desbloquear-pantalla/',
+                {'clave': 'wrong005'},
+                format='json',
+                REMOTE_ADDR='10.0.0.99',
+            )
+        self.assertEqual(r5.status_code, status.HTTP_423_LOCKED)
+        self.assertTrue(r5.data['bloqueado'])
         self.assertTrue(
             EventoAuditoria.objects.filter(accion=AccionAuditoria.MONITOR_BOX_BLOQUEADO).exists()
         )
 
-        # Incluso con clave correcta mientras está bloqueado -> 423
-        r_locked = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '9876'}, format='json')
+        # Incluso con clave correcta, la IP bloqueada sigue en 423
+        r_locked = self.client.post(
+            '/app/monitores/box/desbloquear-pantalla/',
+            {'clave': '98765432'},
+            format='json',
+            REMOTE_ADDR='10.0.0.99',
+        )
         self.assertEqual(r_locked.status_code, status.HTTP_423_LOCKED)
-        self.assertEqual(self.client.get('/app/monitores/box/snapshot/').status_code, status.HTTP_423_LOCKED)
 
-        # Jefa restituye acceso
+        # La pantalla del hospital con token válido NO se bloquea ni se revoca
+        self.assertEqual(self.client.get('/app/monitores/box/snapshot/').status_code, status.HTTP_401_UNAUTHORIZED)
+        resp_box_snap = self.client.get(
+            '/app/monitores/box/snapshot/',
+            HTTP_X_MONITOR_TOKEN=token_v1,
+            REMOTE_ADDR='10.0.0.10',
+        )
+        self.assertEqual(resp_box_snap.status_code, status.HTTP_200_OK)
+
+        # Otra IP diferente tampoco queda bloqueada
+        r_other_ip = self.client.post(
+            '/app/monitores/box/desbloquear-pantalla/',
+            {'clave': '98765432'},
+            format='json',
+            REMOTE_ADDR='10.0.0.20',
+        )
+        self.assertEqual(r_other_ip.status_code, status.HTTP_200_OK)
+
+        # Lockout por IP también en Tótem (5 fallos -> 423) sin afectar a otra IP
+        for idx in range(4):
+            r_t_fail = self.client.post(
+                '/app/monitores/totem/desbloquear/',
+                {'clave': f'badtotem{idx}'},
+                format='json',
+                REMOTE_ADDR='10.0.0.88',
+            )
+            self.assertEqual(r_t_fail.status_code, status.HTTP_401_UNAUTHORIZED)
+        r_t_5 = self.client.post(
+            '/app/monitores/totem/desbloquear/',
+            {'clave': 'badtotem5'},
+            format='json',
+            REMOTE_ADDR='10.0.0.88',
+        )
+        self.assertEqual(r_t_5.status_code, status.HTTP_423_LOCKED)
+        r_t_status_locked = self.client.get('/app/monitores/totem/estado-acceso/', REMOTE_ADDR='10.0.0.88')
+        self.assertTrue(r_t_status_locked.data['bloqueado'])
+        r_t_other = self.client.post(
+            '/app/monitores/totem/desbloquear/',
+            {'clave': 'Totem2026!'},
+            format='json',
+            REMOTE_ADDR='10.0.0.11',
+        )
+        self.assertEqual(r_t_other.status_code, status.HTTP_200_OK)
+
+        # Jefa restituye acceso (limpia estado legacy y caché local)
         self.client.force_authenticate(user=self.jefa)
         with self.captureOnCommitCallbacks(execute=True):
             r_unlock = self.client.post('/app/monitores/admin/restituir-box/')
@@ -331,24 +390,10 @@ class TestRecallsAndMonitorsAPI(TestCase):
             EventoAuditoria.objects.filter(accion=AccionAuditoria.MONITOR_BOX_DESBLOQUEADO).exists()
         )
 
-        # Desbloqueo exitoso emite token
-        self.client.force_authenticate(user=None)
-        r_ok = self.client.post('/app/monitores/box/desbloquear-pantalla/', {'clave': '9876'}, format='json')
-        self.assertEqual(r_ok.status_code, status.HTTP_200_OK)
-        token_v1 = r_ok.data['token']
-
-        # Snapshot de Box con token válido -> 200; sin token -> 401
-        self.assertEqual(self.client.get('/app/monitores/box/snapshot/').status_code, status.HTTP_401_UNAUTHORIZED)
-        resp_box_snap = self.client.get(
-            '/app/monitores/box/snapshot/',
-            HTTP_X_MONITOR_TOKEN=token_v1,
-        )
-        self.assertEqual(resp_box_snap.status_code, status.HTTP_200_OK)
-
         # Jefa cambia la clave -> revoca token anterior y emite MONITOR_TOKEN_REVOKED
         self.client.force_authenticate(user=self.jefa)
         with patch('app.services.monitor_service.emitir_evento_ws') as mock_ws:
-            self.client.patch('/app/monitores/admin/config/', {'nueva_clave_box': '5555'}, format='json')
+            self.client.patch('/app/monitores/admin/config/', {'nueva_clave_box': '55555555'}, format='json')
             revoked_calls = [
                 call for call in mock_ws.call_args_list
                 if call.args[0] == 'sgtp_monitor_box_live' and call.args[1] == 'MONITOR_TOKEN_REVOKED'
@@ -424,13 +469,13 @@ class TestRecallsAndMonitorsAPI(TestCase):
         self.client.force_authenticate(user=self.jefa)
         self.client.patch(
             '/app/monitores/admin/config/',
-            {'nueva_clave_box': '1234', 'formato_nombre_box': FormatoNombreBox.NOMBRE_INICIAL},
+            {'nueva_clave_box': '12345678', 'formato_nombre_box': FormatoNombreBox.NOMBRE_INICIAL},
             format='json',
         )
         self.client.force_authenticate(user=None)
         token = self.client.post(
             '/app/monitores/box/desbloquear-pantalla/',
-            {'clave': '1234'},
+            {'clave': '12345678'},
             format='json',
         ).data['token']
         resp_box = self.client.get('/app/monitores/box/snapshot/', HTTP_X_MONITOR_TOKEN=token)
@@ -465,11 +510,11 @@ class TestRecallsAndMonitorsAPI(TestCase):
             )
 
             self.client.force_authenticate(user=self.jefa)
-            self.client.patch('/app/monitores/admin/config/', {'nueva_clave_box': '1234'}, format='json')
+            self.client.patch('/app/monitores/admin/config/', {'nueva_clave_box': '12345678'}, format='json')
             self.client.force_authenticate(user=None)
             token = self.client.post(
                 '/app/monitores/box/desbloquear-pantalla/',
-                {'clave': '1234'},
+                {'clave': '12345678'},
                 format='json',
             ).data['token']
             resp_tts_box = self.client.get(
@@ -490,7 +535,7 @@ class TestRecallsAndMonitorsAPI(TestCase):
         SuscripcionPushTurno.objects.create(
             fecha=ayer,
             numero_llamado='Ext-99',
-            endpoint='https://push.example/old',
+            endpoint='https://fcm.googleapis.com/fcm/send/old',
             p256dh='oldk',
             auth='olda',
         )
@@ -500,7 +545,7 @@ class TestRecallsAndMonitorsAPI(TestCase):
             {
                 'numero_llamado': 'ext1',
                 'subscription': {
-                    'endpoint': 'https://push.example/sub1',
+                    'endpoint': 'https://fcm.googleapis.com/fcm/send/sub1',
                     'keys': {'p256dh': 'pub1', 'auth': 'auth1'},
                 },
             },
@@ -516,7 +561,7 @@ class TestRecallsAndMonitorsAPI(TestCase):
         self.assertNotIn('Valentina', json.dumps(payload))
 
         # Simular 410 Gone en _enviar_uno
-        sub_obj = SuscripcionPushTurno.objects.get(endpoint='https://push.example/sub1')
+        sub_obj = SuscripcionPushTurno.objects.get(endpoint='https://fcm.googleapis.com/fcm/send/sub1')
         mock_resp = MagicMock()
         mock_resp.status_code = 410
         exc = WebPushException('Gone', response=mock_resp)

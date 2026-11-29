@@ -21,6 +21,13 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 
+def sanear_celda(valor: Any) -> Any:
+    """Neutraliza inyección de fórmulas Excel anteponiendo apóstrofe a strings peligrosos."""
+    if isinstance(valor, str) and valor.lstrip(' ').startswith(('=', '+', '-', '@', '\t', '\r')):
+        return f"'{valor}"
+    return valor
+
+
 # ==============================================================================
 # Paleta institucional y metadatos de Triage (alineados con pdf.py)
 # ==============================================================================
@@ -206,7 +213,7 @@ class ReportExcelGenerator:
         for idx_fila, valores in enumerate(filas_datos):
             es_par = idx_fila % 2 == 1
             for col_idx, valor in enumerate(valores, start=1):
-                celda = ws.cell(row=fila_actual, column=col_idx, value=valor)
+                celda = ws.cell(row=fila_actual, column=col_idx, value=sanear_celda(valor))
                 celda.font = cls._FONT_CELL
                 celda.border = cls._BORDER_CELL
                 if es_par:

@@ -6,10 +6,11 @@ from django.db import transaction
 from django.urls import path, include
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 
-from app.models.user import Personal, HabilitacionHoraria, PlanificacionHorasExtras
+from app.models.user import Personal, RolPersonal, HabilitacionHoraria, PlanificacionHorasExtras
 from app.schemas.user import PersonalSerializer, HabilitacionHorariaSerializer, PlanificacionHorasExtrasSerializer
 from app.services.auth_service import AuthenticationService
 from app.services.audit_service import AuditService
@@ -61,7 +62,41 @@ class PersonalViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer: PersonalSerializer) -> None:
+        actor = self.request.user
+        instance = serializer.instance
+        rol_anterior = instance.rol
+        activo_anterior = instance.activo
+        nuevo_rol = serializer.validated_data.get('rol', rol_anterior)
+        cambia_rol = 'rol' in serializer.validated_data and nuevo_rol != rol_anterior
+        cambia_password = bool(serializer.validated_data.get('password'))
+        cambia_activo = 'activo' in serializer.validated_data and serializer.validated_data['activo'] != activo_anterior
+
+        if instance.pk == actor.pk and cambia_rol:
+            raise PermissionDenied("No puede modificar su propio rol operativo.")
+
+        if getattr(actor, 'rol', None) == RolPersonal.JEFA:
+            if rol_anterior in (RolPersonal.ADMIN, RolPersonal.JEFA):
+                raise PermissionDenied(
+                    "Restricción RBAC: La Jefa no puede modificar cuentas de Administrador o Jefatura."
+                )
+            if nuevo_rol in (RolPersonal.ADMIN, RolPersonal.JEFA):
+                raise PermissionDenied(
+                    "Restricción RBAC: Una Jefa no puede asignar el rol 'Admin' o 'Jefa'."
+                )
+
         instance = serializer.save()
+
+        if cambia_rol or (cambia_activo and not instance.activo):
+            AuthenticationService.invalidar_accesos_usuario(instance)
+
+        cambios = []
+        if cambia_rol:
+            cambios.append({'campo': 'rol', 'antes': rol_anterior, 'despues': instance.rol})
+        if cambia_activo:
+            cambios.append({'campo': 'activo', 'antes': str(activo_anterior), 'despues': str(instance.activo)})
+        if cambia_password:
+            cambios.append({'campo': 'password', 'antes': '***', 'despues': '*** (actualizada)'})
+
         notificar_cambio_estado_personal(instance, accion='ACTUALIZADO')
         AuditService.registrar_evento(
             accion=AccionAuditoria.USUARIO_EDITADO,
@@ -70,14 +105,30 @@ class PersonalViewSet(viewsets.ModelViewSet):
             descripcion=f'Modificación de perfil: {instance.nombre} {instance.apellidos} ({instance.email})',
             entidad_tipo='Personal',
             entidad_id=instance.pk,
-            metadata={'rol': instance.rol},
+            cambios=cambios,
+            metadata={
+                'rol': instance.rol,
+                'cambio_rol': cambia_rol,
+                'cambio_activo': cambia_activo,
+                'cambio_password': cambia_password,
+            },
             request=self.request
         )
 
     def perform_destroy(self, instance: Personal) -> None:
-        """Aplica borrado lógico (Soft-Delete) desactivando la cuenta del personal."""
+        """Aplica borrado lógico (Soft-Delete) desactivando la cuenta del personal e invalidando accesos."""
         instance.delete()
         notificar_cambio_estado_personal(instance, accion='ELIMINADO')
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.USUARIO_BLOQUEADO,
+            usuario=self.request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f'Baja lógica de personal: {instance.email} ({instance.rol})',
+            entidad_tipo='Personal',
+            entidad_id=instance.pk,
+            metadata={'rol': instance.rol, 'email': instance.email, 'baja_logica': True},
+            request=self.request,
+        )
 
     @action(detail=True, methods=['patch'], url_path='reactivar')
     def reactivar(self, request, pk=None) -> Response:
@@ -188,6 +239,21 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
                 hab2.save()
 
             notificar_cambio_estado_personal(accion='HABILITACION_HORARIA_CREADA')
+            AuditService.registrar_evento(
+                accion=AccionAuditoria.HABILITACION_HORARIA_CREADA,
+                usuario=request.user,
+                resultado=ResultadoAuditoria.EXITO,
+                descripcion=f'Habilitación horaria nocturna autorizada para {hab1.personal.email} ({fecha_d1})',
+                entidad_tipo='HabilitacionHoraria',
+                entidad_id=hab1.pk,
+                metadata={
+                    'personal': hab1.personal.email,
+                    'fecha': str(fecha_d1),
+                    'nocturna': True,
+                    'tramos': [hab1.pk, hab2.pk],
+                },
+                request=request,
+            )
             serializer1 = self.get_serializer(hab1)
             serializer2 = self.get_serializer(hab2)
             return Response(
@@ -240,6 +306,16 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
         instance = self.get_object()
         instance.restore()
         notificar_cambio_estado_personal(instance.personal, accion='HABILITACION_HORARIA_REACTIVADA')
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.HABILITACION_HORARIA_CREADA,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f'Reactivación de habilitación horaria de {instance.personal.email} ({instance.fecha})',
+            entidad_tipo='HabilitacionHoraria',
+            entidad_id=instance.pk,
+            metadata={'personal': instance.personal.email, 'fecha': str(instance.fecha), 'reactivada': True},
+            request=request,
+        )
         serializer = self.get_serializer(instance)
         return Response(
             {
@@ -260,12 +336,14 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
         - 'dia': Revoca todas las habilitaciones de una 'fecha' específica.
         - 'ids': Revoca la lista explícita de IDs en 'ids'.
         """
-        personal_id = request.data.get('personal_id')
+        personal_id_raw = request.data.get('personal_id')
         alcance = request.data.get('alcance', 'dia')
 
-        if not personal_id:
+        try:
+            personal_id = int(personal_id_raw)
+        except (TypeError, ValueError):
             return Response(
-                {"error": "Debe especificar 'personal_id'."},
+                {"error": "El parámetro 'personal_id' es obligatorio y debe ser numérico."},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -274,10 +352,19 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
         if alcance == 'todas':
             anio = request.data.get('anio')
             mes = request.data.get('mes')
-            if anio:
-                qs = qs.filter(fecha__year=anio)
-            if mes:
-                qs = qs.filter(fecha__month=mes)
+            try:
+                if anio is not None and str(anio).strip() != '':
+                    qs = qs.filter(fecha__year=int(anio))
+                if mes is not None and str(mes).strip() != '':
+                    mes_int = int(mes)
+                    if not (1 <= mes_int <= 12):
+                        raise ValueError("Mes fuera de rango")
+                    qs = qs.filter(fecha__month=mes_int)
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "Los parámetros 'anio' y 'mes' deben ser numéricos válidos."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
         elif alcance == 'semana':
             fecha_str = request.data.get('fecha')
             if not fecha_str:
@@ -285,17 +372,31 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
                     {"error": "Debe especificar 'fecha' para alcance de semana."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            fecha_ref = datetime.strptime(str(fecha_str)[:10], '%Y-%m-%d').date()
+            try:
+                fecha_ref = datetime.strptime(str(fecha_str)[:10], '%Y-%m-%d').date()
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "Formato de 'fecha' inválido. Use YYYY-MM-DD."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             dia_semana = fecha_ref.weekday()  # 0 = Lunes, 6 = Domingo
             lunes = fecha_ref - timedelta(days=dia_semana)
             domingo = lunes + timedelta(days=6)
             qs = qs.filter(fecha__range=[lunes, domingo])
         elif alcance == 'rango':
-            fecha_desde = request.data.get('fecha_desde')
-            fecha_hasta = request.data.get('fecha_hasta')
-            if not fecha_desde or not fecha_hasta:
+            fecha_desde_raw = request.data.get('fecha_desde')
+            fecha_hasta_raw = request.data.get('fecha_hasta')
+            if not fecha_desde_raw or not fecha_hasta_raw:
                 return Response(
                     {"error": "Debe especificar 'fecha_desde' y 'fecha_hasta'."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            try:
+                fecha_desde = datetime.strptime(str(fecha_desde_raw)[:10], '%Y-%m-%d').date()
+                fecha_hasta = datetime.strptime(str(fecha_hasta_raw)[:10], '%Y-%m-%d').date()
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "Formato de 'fecha_desde'/'fecha_hasta' inválido. Use YYYY-MM-DD."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
             qs = qs.filter(fecha__range=[fecha_desde, fecha_hasta])
@@ -306,12 +407,26 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
                     {"error": "Debe especificar 'fecha'."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            qs = qs.filter(fecha=fecha_str)
-        elif alcance == 'ids':
-            ids = request.data.get('ids', [])
-            if not ids:
+            try:
+                fecha_dia = datetime.strptime(str(fecha_str)[:10], '%Y-%m-%d').date()
+            except (TypeError, ValueError):
                 return Response(
-                    {"error": "Debe proveer una lista no vacía de 'ids'."},
+                    {"error": "Formato de 'fecha' inválido. Use YYYY-MM-DD."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            qs = qs.filter(fecha=fecha_dia)
+        elif alcance == 'ids':
+            ids_raw = request.data.get('ids', [])
+            if not isinstance(ids_raw, list) or not ids_raw or len(ids_raw) > 500:
+                return Response(
+                    {"error": "Debe proveer una lista válida y no vacía de 'ids' (máx. 500)."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            try:
+                ids = [int(i) for i in ids_raw]
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "Todos los elementos de 'ids' deben ser enteros válidos."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
             qs = qs.filter(id__in=ids)
@@ -351,6 +466,16 @@ class HabilitacionHorariaViewSet(viewsets.ModelViewSet):
                 plan.save(update_fields=['total_horas_mensual'])
 
         notificar_cambio_estado_personal(accion='HABILITACION_HORARIA_REVOCADA_LOTE')
+        AuditService.registrar_evento(
+            accion=AccionAuditoria.HABILITACION_HORARIA_REVOCADA,
+            usuario=request.user,
+            resultado=ResultadoAuditoria.EXITO,
+            descripcion=f'Revocación en lote ({count} habilitaciones, alcance={alcance})',
+            entidad_tipo='HabilitacionHoraria',
+            entidad_id=str(personal_id),
+            metadata={'personal_id': personal_id, 'revocadas_count': count, 'alcance': alcance},
+            request=request,
+        )
         return Response(
             {
                 "detail": f"Se revocaron exitosamente {count} autorizaciones de horas extras.",

@@ -1,13 +1,16 @@
 """
 Tests de Políticas de Autenticación, Bloqueo tras 3 Intentos, Jerarquía RBAC y Restricción Horaria.
 """
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
+from unittest.mock import patch
+from django.core.cache import cache
 from django.test import TestCase, RequestFactory
 from django.utils import timezone
 from django.core.exceptions import PermissionDenied
 from django.conf import settings
+from rest_framework.test import APIClient
 
-from app.models.user import Personal, RolPersonal, HabilitacionHoraria
+from app.models.user import Personal, RolPersonal, HabilitacionHoraria, DiaLaboralPersonal
 from app.services.auth_service import AuthenticationService
 from app.middlewares.security import ShiftScheduleRestrictionMiddleware
 from django.http import HttpResponse
@@ -15,7 +18,9 @@ from django.http import HttpResponse
 
 class AuthenticationRBACTestCase(TestCase):
     def setUp(self):
+        cache.clear()
         self.factory = RequestFactory()
+        self.client = APIClient()
 
         self.admin_user = Personal.objects.create_user(
             email='admin@hospital.local',
@@ -44,34 +49,73 @@ class AuthenticationRBACTestCase(TestCase):
             fin_turno=time(16, 0)
         )
 
+    def tearDown(self):
+        cache.clear()
+
     def test_bloqueo_automatico_al_tercer_intento_fallido(self):
-        """Al 3er fallo consecutivo, la cuenta debe quedar activo=False y bloqueada."""
-        # Intento 1
-        user, err = AuthenticationService.autenticar_personal(self.admision_user.email, 'clave_erronea_1')
-        self.assertIsNone(user)
+        """Al 5to fallo consecutivo desde la misma IP, activa lockout temporal en caché sin bloquear globalmente en BD."""
+        for _ in range(4):
+            user, err = AuthenticationService.autenticar_personal(
+                self.admision_user.email, 'clave_erronea', ip_cliente='10.0.0.10'
+            )
+            self.assertIsNone(user)
+            self.assertEqual(err, AuthenticationService.LOGIN_UNIFORM_ERROR)
+
         self.admision_user.refresh_from_db()
-        self.assertEqual(self.admision_user.cant_intentos, 1)
         self.assertTrue(self.admision_user.activo)
 
-        # Intento 2
-        user, err = AuthenticationService.autenticar_personal(self.admision_user.email, 'clave_erronea_2')
+        # 5to fallo activa lockout temporal para (email, 10.0.0.10)
+        user, err = AuthenticationService.autenticar_personal(
+            self.admision_user.email, 'clave_erronea_5', ip_cliente='10.0.0.10'
+        )
         self.assertIsNone(user)
-        self.admision_user.refresh_from_db()
-        self.assertEqual(self.admision_user.cant_intentos, 2)
-        self.assertTrue(self.admision_user.activo)
+        self.assertEqual(err, AuthenticationService.LOGIN_UNIFORM_ERROR)
 
-        # Intento 3 -> Bloqueo
-        user, err = AuthenticationService.autenticar_personal(self.admision_user.email, 'clave_erronea_3')
-        self.assertIsNone(user)
-        self.assertIn("ha sido bloqueada automáticamente", err)
-        self.admision_user.refresh_from_db()
-        self.assertEqual(self.admision_user.cant_intentos, 3)
-        self.assertFalse(self.admision_user.activo)
+        # Incluso con clave correcta desde la misma IP, permanece bloqueado en caché (15 min)
+        user_locked, err_locked = AuthenticationService.autenticar_personal(
+            self.admision_user.email, 'OperadorPass123!', ip_cliente='10.0.0.10'
+        )
+        self.assertIsNone(user_locked)
+        self.assertEqual(err_locked, AuthenticationService.LOGIN_UNIFORM_ERROR)
 
-        # Intento 4 con clave correcta -> Rechazado por cuenta inactiva
-        user, err = AuthenticationService.autenticar_personal(self.admision_user.email, 'OperadorPass123!')
-        self.assertIsNone(user)
-        self.assertIn("Cuenta deshabilitada o bloqueada", err)
+        # Desde otra IP legítima NO sufre DoS global
+        user_other_ip, err_other_ip = AuthenticationService.autenticar_personal(
+            self.admision_user.email, 'OperadorPass123!', ip_cliente='10.0.0.99'
+        )
+        self.assertIsNotNone(user_other_ip)
+        self.assertIsNone(err_other_ip)
+
+    def test_login_view_uniforme_401_y_sin_token_en_json(self):
+        """LoginView siempre retorna HTTP 401 uniforme en fallos y nunca expone 'token' en JSON."""
+        resp_fail = self.client.post(
+            '/app/auth/login/',
+            {'email': self.admision_user.email, 'password': 'WrongPassword1!'},
+            format='json',
+        )
+        self.assertEqual(resp_fail.status_code, 401)
+        self.assertEqual(resp_fail.data['detail'], AuthenticationService.LOGIN_UNIFORM_ERROR)
+
+        resp_missing = self.client.post(
+            '/app/auth/login/',
+            {'email': 'noexiste@hospital.local', 'password': 'WrongPassword1!'},
+            format='json',
+        )
+        self.assertEqual(resp_missing.status_code, 401)
+        self.assertEqual(resp_missing.data['detail'], AuthenticationService.LOGIN_UNIFORM_ERROR)
+
+        resp_ok = self.client.post(
+            '/app/auth/login/',
+            {'email': self.jefa_user.email, 'password': 'JefaPassword123!'},
+            format='json',
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertNotIn('token', resp_ok.data)
+        self.assertIn('usuario', resp_ok.data)
+
+        resp_me = self.client.get('/app/auth/session/')
+        self.assertEqual(resp_me.status_code, 200)
+        self.assertNotIn('token', resp_me.data)
+        self.assertIn('usuario', resp_me.data)
 
     def test_desbloqueo_manual_por_jefa_o_admin(self):
         """Jefa o Admin pueden desbloquear la cuenta."""
@@ -286,10 +330,10 @@ class AuthenticationRBACTestCase(TestCase):
         self.assertFalse(personal_bloqueado.activo)
         self.assertEqual(personal_bloqueado.cant_intentos, 3)
 
-        # Verificar que el usuario no puede iniciar sesión
+        # Verificar que el usuario no puede iniciar sesión (mensaje uniforme)
         user, err = AuthenticationService.autenticar_personal(self.admision_user.email, 'OperadorPass123!')
         self.assertIsNone(user)
-        self.assertIn("deshabilitada o bloqueada", err)
+        self.assertEqual(err, AuthenticationService.LOGIN_UNIFORM_ERROR)
 
         # 2. Desbloqueo manual
         personal_desbloqueado = AuthenticationService.desbloquear_cuenta(
@@ -342,3 +386,61 @@ class AuthenticationRBACTestCase(TestCase):
         self.assertEqual(res.status_code, 201)
         self.assertEqual(res.data['email'], 'nuevo_api_box@hospital.local')
         self.assertEqual(res.data['dias_laborales_detalle'], [0, 1, 2, 3, 4])
+
+    def test_middleware_turno_nocturno_cruce_medianoche_y_exempt_paths(self):
+        """Valida cruce de medianoche en turnos nocturnos y limpieza de EXEMPT_PATHS."""
+        middleware = ShiftScheduleRestrictionMiddleware(lambda req: HttpResponse("OK", status=200))
+
+        # Schema/docs ya no están exentos; rutas de tótem y csrf siguen exentas
+        self.assertNotIn('/api/schema/', middleware.EXEMPT_PATHS)
+        self.assertNotIn('/api/docs/', middleware.EXEMPT_PATHS)
+        for ruta in (
+            '/app/turnos-recepcion/totem/',
+            '/app/monitores/totem/desbloquear/',
+            '/app/monitores/totem/estado-acceso/',
+            '/app/auth/csrf/',
+        ):
+            self.assertIn(ruta, middleware.EXEMPT_PATHS)
+
+        tecnico_nocturno = Personal.objects.create_user(
+            email='guardia_noche@hospital.local',
+            password='Password123!',
+            nombre='Diego',
+            apellidos='Paz',
+            dni=39555666,
+            rol=RolPersonal.BOX,
+            inicio_turno=time(22, 0),
+            fin_turno=time(6, 0),
+        )
+        # Trabaja únicamente viernes (weekday=4)
+        DiaLaboralPersonal.objects.create(personal=tecnico_nocturno, dia_semana=4)
+
+        tz = timezone.get_current_timezone()
+        # Sábado 02:00 (continuación del turno del viernes 22:00->06:00) -> Permitido
+        sabado_2am = timezone.make_aware(datetime(2026, 11, 28, 2, 0), tz)
+        with patch('app.middlewares.security.timezone.now', return_value=sabado_2am):
+            req_sab = self.factory.get('/app/boxes/')
+            req_sab.user = tecnico_nocturno
+            resp_sab = middleware(req_sab)
+            self.assertEqual(resp_sab.status_code, 200)
+
+        # Domingo 02:00 (sábado NO era día laboral) -> Bloqueado 403
+        domingo_2am = timezone.make_aware(datetime(2026, 11, 29, 2, 0), tz)
+        with patch('app.middlewares.security.timezone.now', return_value=domingo_2am):
+            req_dom = self.factory.get('/app/boxes/')
+            req_dom.user = tecnico_nocturno
+            resp_dom = middleware(req_dom)
+            self.assertEqual(resp_dom.status_code, 403)
+
+            # Con HabilitacionHoraria nocturna activa iniciada el sábado -> Permitido
+            HabilitacionHoraria.objects.create(
+                personal=tecnico_nocturno,
+                aprobado_por=self.jefa_user,
+                fecha=domingo_2am.date() - timedelta(days=1),
+                hora_inicio=time(22, 0),
+                hora_fin=time(6, 0),
+                motivo='Guardia nocturna excepcional',
+                activa=True,
+            )
+            resp_dom_hab = middleware(req_dom)
+            self.assertEqual(resp_dom_hab.status_code, 200)

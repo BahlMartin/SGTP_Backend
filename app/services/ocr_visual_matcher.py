@@ -8,11 +8,14 @@ Diseñado específicamente para ejecución liviana en RAM/CPU (Render Free 512 M
 import base64
 import logging
 import math
+import os
 import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+
+from app.core.image_validation import ImageValidationError, validar_data_url
 
 DEFAULT_WEIGHTS: Dict[str, float] = {
     'hog': 0.26,
@@ -30,6 +33,8 @@ MAX_WEIGHT_BY_KEY: Dict[str, float] = {
 }
 
 logger = logging.getLogger(__name__)
+
+os.environ.setdefault('OPENCV_IO_MAX_IMAGE_PIXELS', str(16_777_216))
 
 try:
     import cv2
@@ -107,6 +112,8 @@ class VisualMatcherService:
     Motor de comparación visual de recortes médicos con caché LRU acotada en RAM.
     """
     MAX_CACHE_SIZE = 2500
+    MAX_IMG_CACHE_BYTES = 15 * 1024 * 1024  # 15 MB
+    MAX_TOP_K_STAGE1 = 120
     DEFAULT_WEIGHTS: Dict[str, float] = dict(DEFAULT_WEIGHTS)
     MIN_WEIGHT: float = MIN_WEIGHT
     MAX_WEIGHT: float = MAX_WEIGHT
@@ -115,6 +122,7 @@ class VisualMatcherService:
     CHAMFER_DECAY_SCALE: float = 2.85
     _cache: 'OrderedDict[Tuple[Any, ...], Optional[PreparedVisualCrop]]' = OrderedDict()
     _img_cache: 'OrderedDict[Tuple[Any, ...], str]' = OrderedDict()
+    _img_cache_bytes: int = 0
     _cache_lock = threading.Lock()
 
     @classmethod
@@ -199,6 +207,7 @@ class VisualMatcherService:
         with cls._cache_lock:
             cls._cache.clear()
             cls._img_cache.clear()
+            cls._img_cache_bytes = 0
 
     @classmethod
     def tiene_en_cache(cls, cache_key: Tuple[Any, ...]) -> bool:
@@ -249,38 +258,41 @@ class VisualMatcherService:
         cache_key: Tuple[Any, ...],
         data_url: str,
     ) -> None:
-        """Almacena el DataURL de un recorte histórico respetando MAX_CACHE_SIZE."""
+        """Almacena el DataURL de un recorte histórico respetando MAX_CACHE_SIZE y MAX_IMG_CACHE_BYTES (<= 15 MB)."""
+        val = data_url or ''
+        val_bytes = len(val.encode('utf-8'))
+        if val_bytes > cls.MAX_IMG_CACHE_BYTES:
+            return
         with cls._cache_lock:
-            cls._img_cache[cache_key] = data_url or ''
+            if cache_key in cls._img_cache:
+                prev_val = cls._img_cache.pop(cache_key)
+                cls._img_cache_bytes = max(0, cls._img_cache_bytes - len(prev_val.encode('utf-8')))
+            cls._img_cache[cache_key] = val
+            cls._img_cache_bytes += val_bytes
             cls._img_cache.move_to_end(cache_key)
-            while len(cls._img_cache) > cls.MAX_CACHE_SIZE:
-                cls._img_cache.popitem(last=False)
+            while len(cls._img_cache) > cls.MAX_CACHE_SIZE or cls._img_cache_bytes > cls.MAX_IMG_CACHE_BYTES:
+                _, evicted = cls._img_cache.popitem(last=False)
+                cls._img_cache_bytes = max(0, cls._img_cache_bytes - len(evicted.encode('utf-8')))
 
     @staticmethod
-    def decodificar_bytes_dataurl(data_url: str) -> bytes:
-        """Extrae los bytes binarios de un DataURL limpiando parámetros `;vhash=...`."""
-        if not isinstance(data_url, str):
-            return b''
-        raw_str = data_url.strip()
-        if not raw_str:
-            return b''
-        limpio = _VHASH_PARAM_RE.sub('', raw_str)
-        if limpio.lower().startswith('data:image/'):
-            b64_part = _DATA_URL_PREFIX_RE.sub('', limpio, count=1)
-        elif ';base64,' in limpio:
-            b64_part = limpio.split(';base64,', 1)[1]
-        else:
-            b64_part = limpio
-        b64_part = b64_part.strip()
-        if not b64_part:
-            return b''
-        # Completar padding base64 si fue truncado
-        missing_pad = len(b64_part) % 4
-        if missing_pad:
-            b64_part += '=' * (4 - missing_pad)
+    def decodificar_bytes_dataurl(
+        data_url: str,
+        max_len: int = 100_000,
+        max_width: int = 2000,
+        max_height: int = 1000,
+        max_pixels: int = 1_000_000,
+    ) -> bytes:
+        """Valida estrictamente y decodifica los bytes binarios de un DataURL de imagen."""
         try:
-            return base64.b64decode(b64_part, validate=False)
-        except Exception:
+            _, raw_bytes, _, _ = validar_data_url(
+                data_url,
+                max_len=max_len,
+                max_width=max_width,
+                max_height=max_height,
+                max_pixels=max_pixels,
+            )
+            return raw_bytes
+        except ImageValidationError:
             return b''
 
     @staticmethod
@@ -720,8 +732,9 @@ class VisualMatcherService:
 
         preseleccion.sort(key=lambda item: item[0], reverse=True)
         pesos_norm = cls.normalizar_pesos(pesos)
+        effective_top_k = max(0, min(int(top_k_stage1), cls.MAX_TOP_K_STAGE1))
         resultados: Dict[int, Tuple[float, Dict[str, float]]] = {}
-        for _, cand_id, cand_crop in preseleccion[:top_k_stage1]:
+        for _, cand_id, cand_crop in preseleccion[:effective_top_k]:
             score, metricas = cls.comparar_preparados_detallado(
                 query_crop,
                 cand_crop,

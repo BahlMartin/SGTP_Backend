@@ -2,8 +2,12 @@
 Catálogo Maestro de Estudios Médicos y Prácticas de Laboratorio (Items).
 Incluye modelos para Memoria Adaptativa, Reconocimiento de Patrones Clínicos y Co-ocurrencia.
 """
+import hashlib
+from django.conf import settings
 from django.db import models
 from auditlog.registry import auditlog
+
+from app.core.fields import FernetEncryptedTextField
 
 
 class TipoMuestra(models.TextChoices):
@@ -117,17 +121,28 @@ class EstudioAliasAprendido(models.Model):
         max_length=30,
         choices=[
             ('APROBADO_AUTOMATICO', 'Aprobado Automático'),
+            ('APROBADO', 'Aprobado por Admin'),
             ('REVISADO_JEFA', 'Revisado por Jefa'),
+            ('PENDIENTE', 'Pendiente de Revisión'),
+            ('RECHAZADO', 'Rechazado'),
             ('DESCARTADO', 'Descartado / Inactivo')
         ],
         default='APROBADO_AUTOMATICO',
         verbose_name="Estado de Moderación"
     )
-    imagen_muestra = models.TextField(
+    creado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='alias_ocr_creados',
+        verbose_name="Personal Creador"
+    )
+    imagen_muestra = FernetEncryptedTextField(
         blank=True,
         null=True,
         default='',
-        verbose_name="Recorte de Imagen del Renglón (Base64 WebP)"
+        verbose_name="Recorte de Imagen del Renglón (Base64 WebP Cifrado)"
     )
     fecha_primer_registro = models.DateTimeField(auto_now_add=True)
     fecha_ultima_confirmacion = models.DateTimeField(auto_now=True)
@@ -142,6 +157,41 @@ class EstudioAliasAprendido(models.Model):
     def __str__(self) -> str:
         estudio_nombre = self.estudio.nombre if self.estudio else 'DESCARTADO'
         return f"'{self.texto_patron}' -> {estudio_nombre} (x{self.veces_confirmado})"
+
+
+class ConfirmacionAlias(models.Model):
+    """
+    Registro de confirmaciones por usuario distinto sobre un EstudioAliasAprendido.
+    Evita que un único operador infle votos repetidos sobre el mismo alias.
+    """
+    id = models.AutoField(primary_key=True)
+    alias = models.ForeignKey(
+        EstudioAliasAprendido,
+        on_delete=models.CASCADE,
+        related_name='confirmaciones',
+        verbose_name="Alias Aprendido"
+    )
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='confirmaciones_alias_ocr',
+        verbose_name="Usuario Confirmante"
+    )
+    fecha_confirmacion = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'sgtp_estudios_confirmacion_alias'
+        verbose_name = 'Confirmación de Alias OCR'
+        verbose_name_plural = 'Confirmaciones de Alias OCR'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['alias', 'usuario'],
+                name='uq_confirmacion_alias_usuario',
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"Confirmación Alias #{self.alias_id} por Usuario #{self.usuario_id}"
 
 
 class PerfilEstudioPatron(models.Model):
@@ -176,11 +226,30 @@ class PerfilEstudioPatron(models.Model):
         default=False,
         verbose_name="Definido por Supervisión / Jefa"
     )
-    imagen_muestra = models.TextField(
+    estado_revision = models.CharField(
+        max_length=20,
+        choices=[
+            ('APROBADO', 'Aprobado'),
+            ('PENDIENTE', 'Pendiente de Revisión'),
+            ('RECHAZADO', 'Rechazado'),
+        ],
+        default='PENDIENTE',
+        db_index=True,
+        verbose_name="Estado de Moderación"
+    )
+    creado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='patrones_ocr_creados',
+        verbose_name="Personal Creador"
+    )
+    imagen_muestra = FernetEncryptedTextField(
         blank=True,
         null=True,
         default='',
-        verbose_name="Recorte de Imagen del Renglón (Base64 WebP)"
+        verbose_name="Recorte de Imagen del Renglón (Base64 WebP Cifrado)"
     )
     fecha_creacion = models.DateTimeField(auto_now_add=True)
     fecha_actualizacion = models.DateTimeField(auto_now=True)
@@ -205,6 +274,25 @@ class CoocurrenciaEstudio(models.Model):
     estudio_b_id = models.IntegerField(db_index=True)
     veces_juntos = models.PositiveIntegerField(default=1)
     indice_afinidad = models.FloatField(default=0.0)
+    estado_revision = models.CharField(
+        max_length=20,
+        choices=[
+            ('APROBADO', 'Aprobado'),
+            ('PENDIENTE', 'Pendiente de Revisión'),
+            ('RECHAZADO', 'Rechazado'),
+        ],
+        default='PENDIENTE',
+        db_index=True,
+        verbose_name="Estado de Moderación"
+    )
+    creado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='coocurrencias_ocr_creadas',
+        verbose_name="Personal Creador"
+    )
     fecha_actualizacion = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -243,8 +331,34 @@ class RecorteImagenEstudio(models.Model):
         default='',
         verbose_name="Texto Leído en el Recorte"
     )
-    imagen_muestra = models.TextField(
-        verbose_name="Recorte de Imagen del Renglón (Base64 WebP)"
+    imagen_muestra = FernetEncryptedTextField(
+        verbose_name="Recorte de Imagen del Renglón (Base64 WebP Cifrado)"
+    )
+    imagen_sha256 = models.CharField(
+        max_length=64,
+        db_index=True,
+        blank=True,
+        default='',
+        verbose_name="SHA-256 del DataURL saneado"
+    )
+    estado_revision = models.CharField(
+        max_length=20,
+        choices=[
+            ('APROBADO', 'Aprobado'),
+            ('PENDIENTE', 'Pendiente de Revisión'),
+            ('RECHAZADO', 'Rechazado'),
+        ],
+        default='PENDIENTE',
+        db_index=True,
+        verbose_name="Estado de Moderación"
+    )
+    creado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='recortes_ocr_creados',
+        verbose_name="Personal Creador"
     )
     es_descarte = models.BooleanField(
         default=False,
@@ -260,6 +374,13 @@ class RecorteImagenEstudio(models.Model):
         verbose_name="Votos Negativos (Mal)"
     )
     fecha_registro = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def save(self, *args, **kwargs):
+        if self.imagen_muestra and not self.imagen_sha256:
+            cleaned = str(self.imagen_muestra).strip()
+            if cleaned and not cleaned.startswith('gAAAAA'):
+                self.imagen_sha256 = hashlib.sha256(cleaned.encode('utf-8')).hexdigest()
+        super().save(*args, **kwargs)
 
     class Meta:
         db_table = 'sgtp_recortes_imagen'
@@ -331,10 +452,18 @@ class FeedbackComparacionTrazo(models.Model):
         default='',
         verbose_name="Texto OCR de Consulta"
     )
-    imagen_consulta = models.TextField(
+    imagen_consulta = FernetEncryptedTextField(
         blank=True,
         default='',
-        verbose_name="Recorte de Imagen de Consulta (Base64 WebP)"
+        verbose_name="Recorte de Imagen de Consulta (Base64 WebP Cifrado)"
+    )
+    creado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='feedbacks_trazo_creados',
+        verbose_name="Personal Evaluador"
     )
     estudios_confirmados_ids = models.JSONField(
         default=list,
@@ -393,13 +522,14 @@ class CalibracionComparadorVisual(models.Model):
 Item = Estudios
 CatalogItem = Estudios
 
-# Registro de auditoría
+# Registro de auditoría (excluyendo imágenes Base64 en los 4 modelos OCR)
 auditlog.register(Estudios)
-auditlog.register(EstudioAliasAprendido)
-auditlog.register(PerfilEstudioPatron)
-auditlog.register(RecorteImagenEstudio)
+auditlog.register(EstudioAliasAprendido, exclude_fields=['imagen_muestra'])
+auditlog.register(ConfirmacionAlias)
+auditlog.register(PerfilEstudioPatron, exclude_fields=['imagen_muestra'])
+auditlog.register(RecorteImagenEstudio, exclude_fields=['imagen_muestra'])
 auditlog.register(RecorteEstudio)
-auditlog.register(FeedbackComparacionTrazo)
+auditlog.register(FeedbackComparacionTrazo, exclude_fields=['imagen_consulta'])
 auditlog.register(CalibracionComparadorVisual)
 
 __all__ = [
@@ -408,6 +538,7 @@ __all__ = [
     'SeccionEstudio',
     'Estudios',
     'EstudioAliasAprendido',
+    'ConfirmacionAlias',
     'PerfilEstudioPatron',
     'CoocurrenciaEstudio',
     'RecorteImagenEstudio',

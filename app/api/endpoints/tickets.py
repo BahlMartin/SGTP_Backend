@@ -14,7 +14,7 @@ from rest_framework.routers import DefaultRouter
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import ValidationError
 
-from app.core.permissions import IsAdmisionOrJefa, IsJefaRole
+from app.core.permissions import RolePorAccion
 from app.core.validators import validar_formato_fecha
 from app.models.ticket import (
     Ticket,
@@ -33,7 +33,7 @@ from app.schemas.ticket import (
     NotificacionAdmisionSerializer,
 )
 from app.services.ticket_service import TicketService
-from app.services.audit_service import AuditService
+from app.services.audit_service import AuditService, enmascarar_dni
 from app.services.reception_service import ReceptionService
 from app.models.audit import AccionAuditoria, ResultadoAuditoria, CategoriaAuditoria
 from app.services.triage_service import construir_orden_prioridad_case
@@ -109,8 +109,15 @@ def notificar_eventos_ticket(ticket_instance, accion='NEW_TICKET'):
     # 3. Admisión y Técnicos (Últimos ingresos)
     async_to_sync(channel_layer.group_send)('sgtp_tickets_live', payload_ticket)
 
-    # 4. Reportes (Secretaría / Jefa)
-    async_to_sync(channel_layer.group_send)('sgtp_reports_live', payload_ticket)
+    # 4. Reportes (Secretaría / Jefa): solo señal de recarga sin PHI
+    payload_reports = {
+        'type': 'broadcast_event',
+        'payload': {
+            'event': 'REFRESH_REPORTS',
+            'action': 'REFRESH_REPORTS',
+        }
+    }
+    async_to_sync(channel_layer.group_send)('sgtp_reports_live', payload_reports)
 
 
 class TicketViewSet(viewsets.ModelViewSet):
@@ -129,7 +136,22 @@ class TicketViewSet(viewsets.ModelViewSet):
         'asignaciones_historial__personal',
         'asignaciones_historial__box'
     )
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, RolePorAccion]
+    roles_por_accion = {
+        'list': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'cola_espera': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'retrieve': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'create': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'notificaciones_estudios': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'marcar_todas_notificaciones_leidas': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'marcar_etiquetas_impresas': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'update': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'partial_update': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'destroy': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'rendimiento_personal': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'resumen_estudios': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'tickets_por_personal': {RolPersonal.JEFA, RolPersonal.ADMIN},
+    }
 
     def get_queryset(self):
         qs = super().get_queryset().filter(is_deleted=False)
@@ -166,21 +188,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         fecha_param = request.query_params.get('fecha')
         all_today = request.query_params.get('all_today')
         if fecha_param and all_today in ('true', '1', 'True'):
-            queryset = self.filter_queryset(self.get_queryset())
+            queryset = self.filter_queryset(self.get_queryset())[:1000]
             serializer = self.get_serializer(queryset, many=True)
             return Response(serializer.data)
         return super().list(request, *args, **kwargs)
-
-    def get_permissions(self):
-        if self.action in ['rendimiento_personal', 'resumen_estudios', 'tickets_por_personal']:
-            return [IsAuthenticated(), IsJefaRole()]
-        if self.action in [
-            'notificaciones_estudios',
-            'marcar_todas_notificaciones_leidas',
-            'marcar_etiquetas_impresas',
-        ]:
-            return [IsAuthenticated(), IsAdmisionOrJefa()]
-        return super().get_permissions()
 
     def get_serializer_class(self):
         if self.action in ['create', 'update', 'partial_update']:
@@ -242,8 +253,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         paciente_obj = getattr(ticket, 'paciente', None)
         paciente_dni = getattr(paciente_obj, 'dni', None)
 
-        dni_str = str(paciente_dni or '').strip() or '—'
-        afiliado_str = str(getattr(paciente_obj, 'num_obra_social', '') or '').strip() or 'Sin N°'
+        dni_enmascarado = enmascarar_dni(paciente_dni)
 
         AuditService.registrar_evento(
             accion=AccionAuditoria.TICKET_CREADO,
@@ -252,16 +262,16 @@ class TicketViewSet(viewsets.ModelViewSet):
             resultado=ResultadoAuditoria.EXITO,
             descripcion=(
                 f"Finalización en Admisión (Ticket emitido) — Turno {ticket.num_totem} "
-                f"({ticket.clasificacion_triage}) · DNI: {dni_str} · N° Afiliado: {afiliado_str}"
+                f"({ticket.clasificacion_triage}) · DNI: {dni_enmascarado}"
             )[:255],
             entidad_tipo='Ticket',
             entidad_id=ticket.pk,
             metadata={
                 'sector': 'admision',
+                'num_totem': ticket.num_totem,
                 'turno': ticket.num_totem,
                 'ticket': ticket.num_totem,
-                'dni': dni_str,
-                'numero_afiliado': afiliado_str,
+                'dni_enmascarado': dni_enmascarado,
                 'triage': ticket.clasificacion_triage,
                 'paciente_id': ticket.paciente_id,
             },
@@ -314,7 +324,6 @@ class TicketViewSet(viewsets.ModelViewSet):
         detail=False,
         methods=['get'],
         url_path='notificaciones-estudios',
-        permission_classes=[IsAuthenticated, IsAdmisionOrJefa],
     )
     def notificaciones_estudios(self, request: Request) -> Response:
         """
@@ -353,7 +362,6 @@ class TicketViewSet(viewsets.ModelViewSet):
         detail=False,
         methods=['post'],
         url_path='notificaciones-estudios/marcar-todas-leidas',
-        permission_classes=[IsAuthenticated, IsAdmisionOrJefa],
     )
     def marcar_todas_notificaciones_leidas(self, request: Request) -> Response:
         """Marca todas las notificaciones de estudios pendientes como leídas y sincroniza por WS."""
@@ -378,7 +386,6 @@ class TicketViewSet(viewsets.ModelViewSet):
         detail=True,
         methods=['post'],
         url_path='marcar-etiquetas-impresas',
-        permission_classes=[IsAuthenticated, IsAdmisionOrJefa],
     )
     def marcar_etiquetas_impresas(self, request: Request, pk: str = None) -> Response:
         """
@@ -486,7 +493,7 @@ class TicketViewSet(viewsets.ModelViewSet):
             .annotate(prioridad_peso=orden_medico)
             .order_by('prioridad_peso', 'fecha_hora_admision')
             .select_related('paciente', 'personal_admision')
-            .prefetch_related('estudios__estudio')
+            .prefetch_related('estudios__estudio')[:500]
         )
         serializer = TicketDetailSerializer(tickets_pendientes, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -495,7 +502,6 @@ class TicketViewSet(viewsets.ModelViewSet):
         detail=False,
         methods=['get'],
         url_path='rendimiento-personal',
-        permission_classes=[IsAuthenticated, IsJefaRole]
     )
     def rendimiento_personal(self, request: Request) -> Response:
         """
@@ -504,14 +510,16 @@ class TicketViewSet(viewsets.ModelViewSet):
         Permiso exclusivo: Admin y Jefa.
         """
         fecha = validar_formato_fecha(request.query_params.get('fecha'))
-        datos = TicketService.obtener_rendimiento_personal(fecha_consulta=fecha)
+        datos = TicketService.obtener_rendimiento_personal(
+            fecha_consulta=fecha,
+            solicitante=request.user,
+        )
         return Response(datos, status=status.HTTP_200_OK)
 
     @action(
         detail=False,
         methods=['get'],
         url_path='resumen-estudios',
-        permission_classes=[IsAuthenticated, IsJefaRole]
     )
     def resumen_estudios(self, request: Request) -> Response:
         """
@@ -533,7 +541,6 @@ class TicketViewSet(viewsets.ModelViewSet):
         detail=False,
         methods=['get'],
         url_path=r'personal/(?P<personal_id>\d+)',
-        permission_classes=[IsAuthenticated, IsJefaRole]
     )
     def tickets_por_personal(self, request: Request, personal_id: str = None) -> Response:
         """
@@ -553,7 +560,8 @@ class TicketViewSet(viewsets.ModelViewSet):
             datos = TicketService.obtener_tickets_por_personal(
                 personal_id=int(pid),
                 fecha_consulta=fecha,
-                tipo=tipo
+                tipo=tipo,
+                solicitante=request.user,
             )
             return Response(datos, status=status.HTTP_200_OK)
         except Exception as e:
@@ -571,7 +579,7 @@ router.register(r'', TicketViewSet, basename='tickets')
 urlpatterns = [
     path(
         'personal/<int:personal_id>/',
-        TicketViewSet.as_view({'get': 'tickets_por_personal'}, permission_classes=[IsAuthenticated, IsJefaRole]),
+        TicketViewSet.as_view({'get': 'tickets_por_personal'}),
         name='tickets-por-personal'
     ),
     path('', include(router.urls)),

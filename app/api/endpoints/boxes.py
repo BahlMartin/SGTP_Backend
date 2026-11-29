@@ -2,6 +2,7 @@
 Controlador de Endpoints para Gestión y Operativa de Boxes de Atención.
 """
 from django.urls import path, include
+from django.db import transaction
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework import viewsets, status
@@ -35,22 +36,22 @@ from app.schemas.ticket import (
 )
 from app.models.ticket import Ticket
 from app.services.triage_service import TriageService
-from app.services.audit_service import AuditService
+from app.services.audit_service import AuditService, enmascarar_dni
 from app.models.audit import AccionAuditoria, ResultadoAuditoria, CategoriaAuditoria
-from app.core.permissions import IsBoxOrJefa
+from app.core.permissions import RolePorAccion, IsJefaRole
 from app.services.ticket_service import TicketService
 from app.services.monitor_service import MonitorService
 
 
-def _extraer_traza_paciente(ticket: Ticket | None) -> tuple[str, str, str]:
-    """Extrae (turno_str, dni_str, afiliado_str) de un Ticket para auditoría."""
+def _extraer_traza_paciente(ticket: Ticket | None) -> tuple[str, str, int | None]:
+    """Extrae (num_totem, dni_enmascarado, paciente_id) de un Ticket para auditoría sin PHI en claro."""
     if not ticket:
-        return '—', '—', 'Sin N°'
+        return '—', '—', None
     turno_str = str(getattr(ticket, 'num_totem', '') or '').strip() or '—'
     paciente = getattr(ticket, 'paciente', None)
-    dni_str = str(getattr(paciente, 'dni', '') or '').strip() or '—'
-    afiliado_str = str(getattr(paciente, 'num_obra_social', '') or '').strip() or 'Sin N°'
-    return turno_str, dni_str, afiliado_str
+    dni_enmascarado = enmascarar_dni(getattr(paciente, 'dni', None)) if paciente else '—'
+    paciente_id = getattr(ticket, 'paciente_id', None)
+    return turno_str, dni_enmascarado, paciente_id
 
 
 def notificar_actualizacion_reportes():
@@ -113,7 +114,21 @@ class BoxViewSet(viewsets.ModelViewSet):
     """
     queryset = Box.objects.all().select_related('personal_actual').order_by('numero')
     serializer_class = BoxSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, RolePorAccion]
+    roles_por_accion = {
+        'list': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'retrieve': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'estado_general': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'create': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'destroy': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'update': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'partial_update': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'tomar_box': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'llamar_siguiente': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'rellamar': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'modificar_estudios': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'cerrar_atencion': {RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+    }
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -127,11 +142,24 @@ class BoxViewSet(viewsets.ModelViewSet):
             and not getattr(user, 'is_superuser', False)
         )
 
-        if es_rol_box and 'estado' in serializer.validated_data:
+        if es_rol_box:
+            campos_prohibidos = set(serializer.validated_data.keys()) - {'estado'}
+            if campos_prohibidos:
+                campos_modificados = [
+                    f for f in campos_prohibidos
+                    if self.request.method == 'PATCH' or serializer.validated_data.get(f) != getattr(instance, f)
+                ]
+                if campos_modificados:
+                    raise PermissionDenied(
+                        "Un Técnico de Box solo puede modificar el estado operativo del box."
+                    )
+                for f in campos_prohibidos:
+                    serializer.validated_data.pop(f, None)
+
             if (
                 estado_anterior == EstadoBox.FUERA_DE_SERVICIO
                 or nuevo_estado == EstadoBox.FUERA_DE_SERVICIO
-            ) and nuevo_estado != estado_anterior:
+            ) and (nuevo_estado != estado_anterior or estado_anterior == EstadoBox.FUERA_DE_SERVICIO):
                 raise PermissionDenied(
                     "Solo la Jefa de Laboratorio puede habilitar o poner fuera de servicio un box."
                 )
@@ -148,7 +176,7 @@ class BoxViewSet(viewsets.ModelViewSet):
         # Notificar al WebSocket sobre el cambio de estado
         notificar_monitor_operativo_box(box)
 
-    @action(detail=True, methods=['post'], url_path='tomar-box', permission_classes=[IsBoxOrJefa])
+    @action(detail=True, methods=['post'], url_path='tomar-box')
     def tomar_box(self, request: Request, pk: str = None) -> Response:
         """
         Asigna inmediatamente al técnico solicitante al box físico seleccionado,
@@ -157,17 +185,47 @@ class BoxViewSet(viewsets.ModelViewSet):
         """
         box = self.get_object()
         personal = request.user
+        es_jefa_o_admin = (
+            getattr(personal, 'rol', None) in (RolPersonal.JEFA, RolPersonal.ADMIN)
+            or getattr(personal, 'is_superuser', False)
+        )
 
-        # Liberar al personal de cualquier otro box previo y notificar a WS
-        boxes_previos = list(Box.objects.filter(personal_actual=personal).exclude(pk=box.pk))
-        if boxes_previos:
-            Box.objects.filter(personal_actual=personal).exclude(pk=box.pk).update(personal_actual=None)
-            for b_prev in boxes_previos:
-                b_prev.personal_actual = None
-                notificar_monitor_operativo_box(b_prev)
+        with transaction.atomic():
+            box = Box.objects.select_for_update().select_related('personal_actual').get(pk=box.pk)
+            if not es_jefa_o_admin:
+                if box.estado == EstadoBox.EN_ATENCION or (
+                    box.personal_actual_id is not None
+                    and box.personal_actual_id != personal.pk
+                    and getattr(box.personal_actual, 'activo', True)
+                ):
+                    raise PermissionDenied(
+                        f"El Box {box.numero} se encuentra ocupado por otro técnico o en atención."
+                    )
 
-        box.personal_actual = personal
-        box.save(update_fields=['personal_actual'])
+            tiene_otra_atencion = (
+                Box.objects.filter(personal_actual=personal, estado=EstadoBox.EN_ATENCION)
+                .exclude(pk=box.pk)
+                .exists()
+                or AsignacionesBox.objects.filter(personal=personal, fecha_hora_final__isnull=True)
+                .exclude(box=box)
+                .exists()
+            )
+            if tiene_otra_atencion:
+                return Response(
+                    {"detail": "Tiene una atención abierta sin cerrar en otro Box. Finalícela antes de cambiar de Box."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Liberar al personal de cualquier otro box previo y notificar a WS
+            boxes_previos = list(Box.objects.filter(personal_actual=personal).exclude(pk=box.pk))
+            if boxes_previos:
+                Box.objects.filter(personal_actual=personal).exclude(pk=box.pk).update(personal_actual=None)
+                for b_prev in boxes_previos:
+                    b_prev.personal_actual = None
+                    notificar_monitor_operativo_box(b_prev)
+
+            box.personal_actual = personal
+            box.save(update_fields=['personal_actual'])
 
         # Notificar al WebSocket que un técnico se posicionó en el box
         notificar_monitor_operativo_box(box)
@@ -183,9 +241,9 @@ class BoxViewSet(viewsets.ModelViewSet):
             request=request
         )
 
-        return Response(BoxSerializer(box).data, status=status.HTTP_200_OK)
+        return Response(self.get_serializer(box).data, status=status.HTTP_200_OK)
 
-    @action(detail=True, methods=['post'], url_path='llamar-siguiente', permission_classes=[IsBoxOrJefa])
+    @action(detail=True, methods=['post'], url_path='llamar-siguiente')
     def llamar_siguiente(self, request: Request, pk: str = None) -> Response:
         """
         Llama al siguiente paciente disponible según el algoritmo multibox,
@@ -210,7 +268,7 @@ class BoxViewSet(viewsets.ModelViewSet):
             return Response(
                 {
                     "mensaje": "No hay pacientes en cola de espera pendientes de atención para este Box.",
-                    "box": BoxSerializer(box).data,
+                    "box": self.get_serializer(box).data,
                     "ticket": None
                 },
                 status=status.HTTP_200_OK
@@ -257,25 +315,25 @@ class BoxViewSet(viewsets.ModelViewSet):
         notificar_actualizacion_reportes()
         MonitorService.notificar_llamado_box(ticket, box)
 
-        turno_str, dni_str, afiliado_str = _extraer_traza_paciente(ticket)
+        turno_str, dni_enmascarado, paciente_id = _extraer_traza_paciente(ticket)
         AuditService.registrar_evento(
             accion=AccionAuditoria.PACIENTE_LLAMADO,
             categoria=CategoriaAuditoria.BOX,
             usuario=request.user,
             resultado=ResultadoAuditoria.EXITO,
             descripcion=(
-                f"Llamado en Box {box.numero} — Turno {turno_str} "
-                f"· DNI: {dni_str} · N° Afiliado: {afiliado_str}"
+                f"Llamado en Box {box.numero} — Turno {turno_str} · DNI: {dni_enmascarado}"
             )[:255],
             entidad_tipo='Ticket',
             entidad_id=ticket.pk,
             metadata={
                 'sector': 'box',
                 'box': f'Box {box.numero}',
+                'num_totem': turno_str,
                 'turno': turno_str,
                 'ticket': turno_str,
-                'dni': dni_str,
-                'numero_afiliado': afiliado_str,
+                'dni_enmascarado': dni_enmascarado,
+                'paciente_id': paciente_id,
                 'triage': ticket.clasificacion_triage,
             },
             request=request
@@ -290,7 +348,7 @@ class BoxViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
-    @action(detail=True, methods=['post'], url_path='rellamar', permission_classes=[IsBoxOrJefa])
+    @action(detail=True, methods=['post'], url_path='rellamar')
     def rellamar(self, request: Request, pk: str = None) -> Response:
         """
         Vuelve a llamar en monitor/voz al paciente actualmente en atención en el Box.
@@ -363,7 +421,7 @@ class BoxViewSet(viewsets.ModelViewSet):
 
         MonitorService.notificar_llamado_box(ticket, box)
 
-        turno_str, dni_str, afiliado_str = _extraer_traza_paciente(ticket)
+        turno_str, dni_enmascarado, paciente_id = _extraer_traza_paciente(ticket)
         AuditService.registrar_evento(
             accion=AccionAuditoria.PACIENTE_RELLAMADO,
             categoria=CategoriaAuditoria.BOX,
@@ -371,17 +429,18 @@ class BoxViewSet(viewsets.ModelViewSet):
             resultado=ResultadoAuditoria.EXITO,
             descripcion=(
                 f"Rellamado ({ticket.intentos_llamado}/{MonitorService.MAX_INTENTOS_LLAMADO}) en Box {box.numero} — "
-                f"Turno {turno_str} · DNI: {dni_str}"
+                f"Turno {turno_str} · DNI: {dni_enmascarado}"
             )[:255],
             entidad_tipo='Ticket',
             entidad_id=ticket.pk,
             metadata={
                 'sector': 'box',
                 'box': f'Box {box.numero}',
+                'num_totem': turno_str,
                 'turno': turno_str,
                 'ticket': turno_str,
-                'dni': dni_str,
-                'numero_afiliado': afiliado_str,
+                'dni_enmascarado': dni_enmascarado,
+                'paciente_id': paciente_id,
                 'intentos_llamado': ticket.intentos_llamado,
             },
             request=request,
@@ -395,7 +454,7 @@ class BoxViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-    @action(detail=True, methods=['post'], url_path='modificar-estudios', permission_classes=[IsBoxOrJefa])
+    @action(detail=True, methods=['post'], url_path='modificar-estudios')
     def modificar_estudios(self, request: Request, pk: str = None) -> Response:
         """
         Modifica los estudios de la orden médica durante la atención en Box:
@@ -471,7 +530,7 @@ class BoxViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
-    @action(detail=True, methods=['post'], url_path='cerrar-atencion', permission_classes=[IsBoxOrJefa])
+    @action(detail=True, methods=['post'], url_path='cerrar-atencion')
     def cerrar_atencion(self, request: Request, pk: str = None) -> Response:
         """
         Finaliza o cancela la atención en curso en el Box y lo deja en estado 'Disponible'.
@@ -516,26 +575,27 @@ class BoxViewSet(viewsets.ModelViewSet):
             ).filter(pk=asignacion.ticket_id).first()
 
         es_cancelado = (motivo_cierre == MotivoCierreBox.CANCELADO)
-        turno_str, dni_str, afiliado_str = _extraer_traza_paciente(ticket_instancia)
+        turno_str, dni_enmascarado, paciente_id = _extraer_traza_paciente(ticket_instancia)
         AuditService.registrar_evento(
             accion=AccionAuditoria.ATENCION_CANCELADA if es_cancelado else AccionAuditoria.ATENCION_FINALIZADA,
             categoria=CategoriaAuditoria.BOX,
             usuario=request.user,
             resultado=ResultadoAuditoria.EXITO,
             descripcion=(
-                f"Atención en Box {box.numero} cancelada — Turno {turno_str} · DNI: {dni_str} · N° Afiliado: {afiliado_str}. Motivo: {observaciones_cierre or 'Cancelación en box'}"
+                f"Atención en Box {box.numero} cancelada — Turno {turno_str} · DNI: {dni_enmascarado}. Motivo: {observaciones_cierre or 'Cancelación en box'}"
                 if es_cancelado
-                else f"Atención finalizada en Box {box.numero} — Turno {turno_str} · DNI: {dni_str} · N° Afiliado: {afiliado_str}"
+                else f"Atención finalizada en Box {box.numero} — Turno {turno_str} · DNI: {dni_enmascarado}"
             )[:255],
             entidad_tipo='Box',
             entidad_id=box.id,
             metadata={
                 'sector': 'box',
                 'box': f'Box {box.numero}',
+                'num_totem': turno_str,
                 'turno': turno_str,
                 'ticket': turno_str,
-                'dni': dni_str,
-                'numero_afiliado': afiliado_str,
+                'dni_enmascarado': dni_enmascarado,
+                'paciente_id': paciente_id,
                 'motivo_cierre': motivo_cierre,
                 'observaciones': observaciones_cierre
             },
@@ -605,14 +665,24 @@ class BoxViewSet(viewsets.ModelViewSet):
                             **ws_data,
                         }
                     }
+                    ws_lab_payload = {
+                        'type': 'broadcast_event',
+                        'payload': {
+                            'event': 'ESTUDIOS_MODIFICADOS',
+                            'action': 'ESTUDIOS_MODIFICADOS',
+                            'ticket_id': str(ticket_instancia.id_ticket),
+                            'box_numero': box.numero,
+                            'timestamp': ws_data['timestamp'],
+                        }
+                    }
                     async_to_sync(channel_layer.group_send)('sgtp_tickets_live', ws_payload)
-                    async_to_sync(channel_layer.group_send)('sgtp_lab_live', ws_payload)
+                    async_to_sync(channel_layer.group_send)('sgtp_lab_live', ws_lab_payload)
                     async_to_sync(channel_layer.group_send)('sgtp_monitor_operativo', ws_payload)
 
         return Response(
             {
                 "mensaje": mensaje_respuesta,
-                "box": BoxSerializer(box).data,
+                "box": self.get_serializer(box).data,
                 "asignacion": AsignacionesBoxSerializer(asignacion).data,
                 "ticket": ticket_data,
                 "notificacion": notif_data,
@@ -626,7 +696,7 @@ class BoxViewSet(viewsets.ModelViewSet):
         Monitoreo en tiempo real de todos los boxes para pantallas de sala y supervisión.
         """
         boxes = Box.objects.all().select_related('personal_actual').order_by('numero')
-        return Response(BoxSerializer(boxes, many=True).data, status=status.HTTP_200_OK)
+        return Response(self.get_serializer(boxes, many=True).data, status=status.HTTP_200_OK)
 
 
 class AsignacionesBoxViewSet(viewsets.ReadOnlyModelViewSet):
@@ -635,7 +705,7 @@ class AsignacionesBoxViewSet(viewsets.ReadOnlyModelViewSet):
     """
     queryset = AsignacionesBox.objects.all().select_related('box', 'personal', 'ticket').order_by('-fecha_hora_inicio')
     serializer_class = AsignacionesBoxSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsJefaRole]
 
 
 app_name = 'boxes_endpoints'

@@ -24,7 +24,7 @@ from app.models.reception import (
     TurnoRecepcion,
 )
 from app.models.ticket import Ticket
-from app.services.audit_service import AuditService
+from app.services.audit_service import AuditService, enmascarar_dni
 
 logger = logging.getLogger('app.services.reception')
 
@@ -62,8 +62,17 @@ def notificar_websocket_recepcion(evento: str, action: str, data: Dict[str, Any]
         async_to_sync(channel_layer.group_send)('sgtp_tickets_live', payload)
         # Notificar al canal de cola multibox
         async_to_sync(channel_layer.group_send)('sgtp_queue_live', payload)
-        # Notificar al canal de reportes
-        async_to_sync(channel_layer.group_send)('sgtp_reports_live', payload)
+        # Notificar al canal de reportes solo señal de recarga sin PHI/DNI
+        async_to_sync(channel_layer.group_send)(
+            'sgtp_reports_live',
+            {
+                'type': 'broadcast_event',
+                'payload': {
+                    'event': 'REFRESH_REPORTS',
+                    'action': 'REFRESH_REPORTS',
+                },
+            },
+        )
     except Exception as e:
         logger.warning(f"Error al emitir WebSocket de recepción: {e}")
 
@@ -150,19 +159,19 @@ class ReceptionService:
         return max(max_turno, max_ticket, max_reserva)
 
     @staticmethod
-    def _obtener_datos_paciente_por_dni(dni_raw: Any) -> Tuple[str, str]:
-        """Obtiene DNI y número de afiliado (FLE) del paciente empadronado, con fallback seguro."""
-        dni_str = str(dni_raw or '').strip()
-        afiliado_str = 'No empadronado'
+    def _obtener_datos_paciente_por_dni(dni_raw: Any) -> Tuple[str, Optional[int]]:
+        """Obtiene (dni_enmascarado, paciente_id) del paciente empadronado sin exponer PHI."""
+        dni_enmascarado = enmascarar_dni(dni_raw)
+        paciente_id = None
+        dni_str = "".join(filter(str.isdigit, str(dni_raw or '').strip()))
         if dni_str:
             try:
-                paciente = Paciente.objects.filter(dni=int(dni_str), is_deleted=False).first()
+                paciente = Paciente.objects.filter(dni=int(dni_str), is_deleted=False).only('id_paciente').first()
                 if paciente:
-                    num_os = str(getattr(paciente, 'num_obra_social', '') or '').strip()
-                    afiliado_str = num_os if num_os else 'Sin N°'
+                    paciente_id = paciente.pk
             except (ValueError, TypeError):
                 pass
-        return dni_str or '—', afiliado_str
+        return dni_enmascarado, paciente_id
 
     @staticmethod
     @transaction.atomic
@@ -442,7 +451,7 @@ class ReceptionService:
         MonitorService.notificar_llamado_admision(turno)
 
         try:
-            dni_str, afiliado_str = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
+            dni_enmascarado, paciente_id = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
             usuario_audit = usuario if (usuario and getattr(usuario, 'is_authenticated', False)) else None
             AuditService.registrar_evento(
                 accion=AccionAuditoria.PACIENTE_LLAMADO,
@@ -451,17 +460,17 @@ class ReceptionService:
                 resultado=ResultadoAuditoria.EXITO,
                 request=request,
                 descripcion=(
-                    f"Llamado en Admisión — Turno {turno.numero_llamado} "
-                    f"· DNI: {dni_str} · N° Afiliado: {afiliado_str}"
+                    f"Llamado en Admisión — Turno {turno.numero_llamado} · DNI: {dni_enmascarado}"
                 )[:255],
                 entidad_tipo='TurnoRecepcion',
                 entidad_id=str(turno.id),
                 metadata={
                     'sector': 'admision',
+                    'num_totem': turno.numero_llamado,
                     'turno': turno.numero_llamado,
                     'ticket': turno.numero_llamado,
-                    'dni': dni_str,
-                    'numero_afiliado': afiliado_str,
+                    'dni_enmascarado': dni_enmascarado,
+                    'paciente_id': paciente_id,
                     'intentos_llamado': turno.intentos_llamado,
                 }
             )
@@ -532,7 +541,7 @@ class ReceptionService:
         MonitorService.notificar_llamado_admision(turno)
 
         try:
-            dni_str, afiliado_str = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
+            dni_enmascarado, paciente_id = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
             usuario_audit = usuario if (usuario and getattr(usuario, 'is_authenticated', False)) else None
             AuditService.registrar_evento(
                 accion=AccionAuditoria.TURNO_RELLAMADO,
@@ -542,16 +551,17 @@ class ReceptionService:
                 request=request,
                 descripcion=(
                     f"Rellamado ({turno.intentos_llamado}/{MonitorService.MAX_INTENTOS_LLAMADO}) en Admisión — "
-                    f"Turno {turno.numero_llamado} · DNI: {dni_str}"
+                    f"Turno {turno.numero_llamado} · DNI: {dni_enmascarado}"
                 )[:255],
                 entidad_tipo='TurnoRecepcion',
                 entidad_id=str(turno.id),
                 metadata={
                     'sector': 'admision',
+                    'num_totem': turno.numero_llamado,
                     'turno': turno.numero_llamado,
                     'ticket': turno.numero_llamado,
-                    'dni': dni_str,
-                    'numero_afiliado': afiliado_str,
+                    'dni_enmascarado': dni_enmascarado,
+                    'paciente_id': paciente_id,
                     'intentos_llamado': turno.intentos_llamado,
                 }
             )
@@ -593,7 +603,7 @@ class ReceptionService:
         MonitorService.notificar_estado_admision(turno)
 
         try:
-            dni_str, afiliado_str = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
+            dni_enmascarado, paciente_id = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
             usuario_audit = usuario if (usuario and getattr(usuario, 'is_authenticated', False)) else None
             AuditService.registrar_evento(
                 usuario=usuario_audit,
@@ -603,17 +613,18 @@ class ReceptionService:
                 resultado=ResultadoAuditoria.EXITO,
                 descripcion=(
                     f"Cancelación en Admisión — Turno {turno.numero_llamado} "
-                    f"· DNI: {dni_str} · N° Afiliado: {afiliado_str} ({turno.motivo_cancelacion})"
+                    f"· DNI: {dni_enmascarado} ({turno.motivo_cancelacion})"
                 )[:255],
                 entidad_tipo='TurnoRecepcion',
                 entidad_id=str(turno.id),
                 metadata={
                     'motivo': turno.motivo_cancelacion,
                     'sector': 'admision',
+                    'num_totem': turno.numero_llamado,
                     'turno': turno.numero_llamado,
                     'ticket': turno.numero_llamado,
-                    'dni': dni_str,
-                    'numero_afiliado': afiliado_str,
+                    'dni_enmascarado': dni_enmascarado,
+                    'paciente_id': paciente_id,
                 }
             )
         except Exception as audit_err:
@@ -623,11 +634,18 @@ class ReceptionService:
 
     @staticmethod
     @transaction.atomic
-    def finalizar_turno(turno_id: str) -> TurnoRecepcion:
-        """Marca un turno de recepción como finalizado por su UUID."""
+    def finalizar_turno(
+        turno_id: str,
+        usuario: Optional[Any] = None,
+        request: Optional[Any] = None,
+    ) -> TurnoRecepcion:
+        """Marca un turno de recepción como finalizado por su UUID validando estado previo y registrando auditoría."""
         from app.services.monitor_service import MonitorService
 
         turno = TurnoRecepcion.objects.select_for_update().get(id=turno_id)
+        if turno.estado in [EstadoTurnoRecepcion.FINALIZADO, EstadoTurnoRecepcion.CANCELADO]:
+            raise ValidationError({'estado': f'No se puede finalizar un turno ya {turno.estado.lower()}.'})
+
         turno.estado = EstadoTurnoRecepcion.FINALIZADO
         turno.save(update_fields=['estado', 'updated_at'])
 
@@ -642,6 +660,30 @@ class ReceptionService:
             }
         )
         MonitorService.notificar_estado_admision(turno)
+
+        try:
+            dni_enmascarado, paciente_id = ReceptionService._obtener_datos_paciente_por_dni(turno.dni)
+            usuario_audit = usuario if (usuario and getattr(usuario, 'is_authenticated', False)) else None
+            AuditService.registrar_evento(
+                accion=AccionAuditoria.ATENCION_FINALIZADA,
+                categoria=CategoriaAuditoria.ADMISION,
+                usuario=usuario_audit,
+                resultado=ResultadoAuditoria.EXITO,
+                request=request,
+                descripcion=f"Finalización de turno en Admisión — Turno {turno.numero_llamado} · DNI: {dni_enmascarado}"[:255],
+                entidad_tipo='TurnoRecepcion',
+                entidad_id=str(turno.id),
+                metadata={
+                    'sector': 'admision',
+                    'num_totem': turno.numero_llamado,
+                    'turno': turno.numero_llamado,
+                    'dni_enmascarado': dni_enmascarado,
+                    'paciente_id': paciente_id,
+                },
+            )
+        except Exception as audit_err:
+            logger.warning(f"Error registrando auditoría en finalizar_turno: {audit_err}")
+
         return turno
 
     @staticmethod

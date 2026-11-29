@@ -1,7 +1,12 @@
 """
 Controlador de Endpoints para Autenticación, Cierre de Sesión y Desbloqueos de Emergencia.
 """
+import secrets
+from django.core import signing
+from django.middleware.csrf import get_token
 from django.urls import path
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_protect
 from django.contrib.auth import login, logout
 from rest_framework import status
 from rest_framework.views import APIView
@@ -17,6 +22,7 @@ from app.schemas.user import (
     BloqueoManualSerializer,
     EmergencyUnlockSerializer,
 )
+from app.core.audit_context import resolver_ip_cliente
 from app.services.auth_service import AuthenticationService
 from app.services.audit_service import AuditService
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
@@ -24,12 +30,14 @@ from app.models.box import Box, AsignacionesBox, EstadoBox
 from app.models.user import RolPersonal
 
 
+@method_decorator(csrf_protect, name='dispatch')
 class LoginView(APIView):
     """
     Endpoint de inicio de sesión hospitalario.
-    Evalúa credenciales, políticas de intentos fallidos (bloqueo al 3er fallo).
+    Evalúa credenciales y lockout temporal por (email + IP), respondiendo siempre 401 uniforme.
     """
     permission_classes = [AllowAny]
+    throttle_scope = 'login'
     serializer_class = LoginSerializer
 
     @extend_schema(request=LoginSerializer, responses={200: PersonalAuthSerializer})
@@ -39,38 +47,43 @@ class LoginView(APIView):
 
         email = serializer.validated_data['email']
         password = serializer.validated_data['password']
+        ip_cliente, _, _ = resolver_ip_cliente(request)
 
-        user, error = AuthenticationService.autenticar_personal(email, password)
+        user, error = AuthenticationService.autenticar_personal(
+            email,
+            password,
+            ip_cliente=ip_cliente,
+        )
         if error:
-            status_code = status.HTTP_403_FORBIDDEN if "bloqueada" in error else status.HTTP_401_UNAUTHORIZED
-            return Response({"error": "LOGIN_FAILED", "detail": error}, status=status_code)
+            return Response(
+                {
+                    "error": "LOGIN_FAILED",
+                    "detail": AuthenticationService.LOGIN_UNIFORM_ERROR,
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
 
-        # Iniciar sesión de Django
+        # Iniciar sesión de Django (cookie HttpOnly; nunca retornar session_key en JSON)
         login(request, user)
         if not request.session.session_key:
             request.session.save()
-        
+
         return Response({
             "mensaje": "Inicio de sesión exitoso.",
             "usuario": PersonalAuthSerializer(user).data,
-            "token": request.session.session_key
         }, status=status.HTTP_200_OK)
 
 
 class SessionMeView(APIView):
     """
-    Permite a un usuario autenticado recuperar su perfil y token de sesión activo.
-    Ideal para rehidratar el token de WebSocket tras recargas de página.
+    Permite a un usuario autenticado recuperar su perfil desde la cookie de sesión HttpOnly.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(request=None, responses={200: PersonalAuthSerializer})
     def get(self, request: Request) -> Response:
-        if not request.session.session_key:
-            request.session.save()
         return Response({
             "usuario": PersonalAuthSerializer(request.user).data,
-            "token": request.session.session_key
         }, status=status.HTTP_200_OK)
 
 
@@ -170,22 +183,54 @@ class EmergencyUnlockView(APIView):
     mediante token criptográfico configurado en .env.
     """
     permission_classes = [AllowAny]
+    throttle_scope = 'emergency'
     serializer_class = EmergencyUnlockSerializer
 
     @extend_schema(request=EmergencyUnlockSerializer)
     def post(self, request: Request) -> Response:
         serializer = EmergencyUnlockSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        ip_cliente, _, _ = resolver_ip_cliente(request)
 
-        user = AuthenticationService.autodesbloqueo_emergencia(
+        AuthenticationService.autodesbloqueo_emergencia(
             email=serializer.validated_data['email'],
-            token_emergencia=serializer.validated_data['token_emergencia']
+            token_emergencia=serializer.validated_data['token_emergencia'],
+            ip_cliente=ip_cliente,
         )
 
         return Response({
-            "mensaje": f"Autodesbloqueo de emergencia exitoso para {user.email}.",
-            "rol": user.rol
+            "mensaje": "Autodesbloqueo de emergencia ejecutado correctamente.",
         }, status=status.HTTP_200_OK)
+
+
+class WsTicketView(APIView):
+    """
+    Emite un ticket WebSocket efímero firmado (30s, un solo uso en caché)
+    para autenticar conexiones WebSocket cross-origin sin exponer cookies o session_key.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(request=None, responses={200: dict})
+    def post(self, request: Request) -> Response:
+        ticket = signing.dumps(
+            {'uid': request.user.pk, 'n': secrets.token_hex(8)},
+            salt='sgtp.ws',
+        )
+        return Response({'ticket': ticket, 'expires_in': 30}, status=status.HTTP_200_OK)
+
+
+class CsrfBootstrapView(APIView):
+    """
+    Inicializa de forma explícita la cookie csrftoken para clientes SPA
+    antes de ejecutar la primera mutación POST/PUT/PATCH/DELETE.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    @extend_schema(request=None, responses={200: dict})
+    def get(self, request: Request) -> Response:
+        csrf_token = get_token(request)
+        return Response({'csrfToken': csrf_token}, status=status.HTTP_200_OK)
 
 
 class HealthPingView(APIView):
@@ -195,6 +240,7 @@ class HealthPingView(APIView):
     """
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = 'ping'
 
     @extend_schema(request=None, responses={200: dict})
     def get(self, request: Request) -> Response:
@@ -207,6 +253,8 @@ urlpatterns = [
     path('login/', LoginView.as_view(), name='login'),
     path('logout/', LogoutView.as_view(), name='logout'),
     path('session/', SessionMeView.as_view(), name='session-me'),
+    path('ws-ticket/', WsTicketView.as_view(), name='ws-ticket'),
+    path('csrf/', CsrfBootstrapView.as_view(), name='csrf-bootstrap'),
     path('ping/', HealthPingView.as_view(), name='health-ping'),
     path('desbloquear/', DesbloqueoManualView.as_view(), name='desbloqueo-manual'),
     path('bloquear/', BloqueoManualView.as_view(), name='bloqueo-manual'),
@@ -217,6 +265,8 @@ __all__ = [
     'LoginView',
     'LogoutView',
     'SessionMeView',
+    'WsTicketView',
+    'CsrfBootstrapView',
     'HealthPingView',
     'DesbloqueoManualView',
     'BloqueoManualView',

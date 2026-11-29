@@ -13,7 +13,7 @@ class IsAdminRole(permissions.BasePermission):
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         user = request.user
-        return bool(user and user.is_authenticated and user.rol == RolPersonal.ADMIN)
+        return bool(user and user.is_authenticated and user.is_active and user.rol == RolPersonal.ADMIN)
 
 
 class IsJefaRole(permissions.BasePermission):
@@ -21,21 +21,37 @@ class IsJefaRole(permissions.BasePermission):
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         user = request.user
-        return bool(user and user.is_authenticated and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA])
+        return bool(
+            user and user.is_authenticated and user.is_active
+            and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA]
+        )
 
 
 class IsAdmisionOrJefa(permissions.BasePermission):
-    """Permiso para Admisión, Box, Jefa o Admin."""
+    """Permiso exclusivo para Admisión, Jefa o Admin (SIN Box)."""
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         user = request.user
-        # Agregamos RolPersonal.BOX al final de la lista de roles permitidos
-        return bool(user and user.is_authenticated and user.rol in [
-            RolPersonal.ADMIN, 
-            RolPersonal.JEFA, 
-            RolPersonal.ADMISION, 
-            RolPersonal.BOX
-        ])
+        return bool(
+            user and user.is_authenticated and user.is_active
+            and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA, RolPersonal.ADMISION]
+        )
+
+
+class IsAdmisionBoxOrJefa(permissions.BasePermission):
+    """Permiso asistencial para Admisión, Box, Jefa o Admin."""
+
+    def has_permission(self, request: Request, view: APIView) -> bool:
+        user = request.user
+        return bool(
+            user and user.is_authenticated and user.is_active
+            and user.rol in [
+                RolPersonal.ADMIN,
+                RolPersonal.JEFA,
+                RolPersonal.ADMISION,
+                RolPersonal.BOX,
+            ]
+        )
 
 
 class IsBoxOrJefa(permissions.BasePermission):
@@ -43,7 +59,10 @@ class IsBoxOrJefa(permissions.BasePermission):
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         user = request.user
-        return bool(user and user.is_authenticated and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA, RolPersonal.BOX])
+        return bool(
+            user and user.is_authenticated and user.is_active
+            and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA, RolPersonal.BOX]
+        )
 
 
 class IsSecretariaOrJefa(permissions.BasePermission):
@@ -51,7 +70,26 @@ class IsSecretariaOrJefa(permissions.BasePermission):
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         user = request.user
-        return bool(user and user.is_authenticated and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA, RolPersonal.SECRETARIA])
+        return bool(
+            user and user.is_authenticated and user.is_active
+            and user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA, RolPersonal.SECRETARIA]
+        )
+
+
+class RolePorAccion(permissions.BasePermission):
+    """
+    Permiso declarativo por acción de ViewSet (deny-by-default).
+    Lee `view.roles_por_accion[getattr(view, 'action', None)]` (default `set()`).
+    """
+
+    def has_permission(self, request: Request, view: APIView) -> bool:
+        user = request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return False
+        roles_map = getattr(view, 'roles_por_accion', None) or {}
+        action_name = getattr(view, 'action', None)
+        allowed_roles = roles_map.get(action_name, set())
+        return user.rol in allowed_roles
 
 
 class JerarquiaCreacionPersonalPermission(permissions.BasePermission):
@@ -65,12 +103,14 @@ class JerarquiaCreacionPersonalPermission(permissions.BasePermission):
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         user = request.user
-        if not (user and user.is_authenticated):
+        if not (user and user.is_authenticated and user.is_active):
             return False
         return user.rol in [RolPersonal.ADMIN, RolPersonal.JEFA]
 
     def has_object_permission(self, request: Request, view: APIView, obj: Any) -> bool:
         user = request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return False
         if user.rol == RolPersonal.ADMIN:
             return True
         if user.rol == RolPersonal.JEFA:
@@ -85,7 +125,9 @@ __all__ = [
     'IsAdminRole',
     'IsJefaRole',
     'IsAdmisionOrJefa',
+    'IsAdmisionBoxOrJefa',
     'IsBoxOrJefa',
     'IsSecretariaOrJefa',
+    'RolePorAccion',
     'JerarquiaCreacionPersonalPermission',
 ]

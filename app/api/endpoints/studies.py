@@ -3,6 +3,7 @@ Controlador de Endpoints para Catálogo de Estudios Médicos (Studies).
 """
 from django.urls import path, include
 from rest_framework import viewsets, filters, permissions
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.routers import DefaultRouter
 from rest_framework.permissions import IsAuthenticated
 from rapidfuzz import fuzz
@@ -12,7 +13,7 @@ from channels.layers import get_channel_layer
 
 from app.models.studies import Estudios, EstudioAliasAprendido, PerfilEstudioPatron
 from app.schemas.studies import EstudiosSerializer
-from app.core.permissions import IsJefaRole
+from app.core.permissions import IsJefaRole, IsAdmisionBoxOrJefa
 from app.services.ocr_service import normalizar_texto_clinico, ALIAS_CLINICOS_MAP
 
 
@@ -27,20 +28,22 @@ class EstudiosViewSet(viewsets.ModelViewSet):
     search_fields = ['codigo_practica', 'nombre']
 
     def filter_queryset(self, queryset):
-        base_qs = super().filter_queryset(queryset)
         search_term = (self.request.query_params.get('search') or '').strip()
+        if len(search_term) > 100:
+            raise DRFValidationError({'search': 'El parámetro search no puede superar los 100 caracteres.'})
+        base_qs = super().filter_queryset(queryset)
         if not search_term:
             return base_qs
 
         q_norm = normalizar_texto_clinico(search_term)
         if len(q_norm) < 2:
-            return base_qs
+            return base_qs[:200]
 
         learned_ids = set()
 
         # 1. Alias aprendidos en EstudioAliasAprendido (substring o fuzzy)
         alias_qs = EstudioAliasAprendido.objects.filter(
-            estado_revision__in=['APROBADO_AUTOMATICO', 'REVISADO_JEFA'],
+            estado_revision__in=['APROBADO', 'APROBADO_AUTOMATICO', 'REVISADO_JEFA'],
             estudio__isnull=False,
         ).values_list('texto_patron', 'estudio_id')
 
@@ -67,7 +70,7 @@ class EstudiosViewSet(viewsets.ModelViewSet):
                     learned_ids.add(est_id)
 
         # 3. Baterías / Combos aprendidos o configurados (PerfilEstudioPatron)
-        for patron_perfil in PerfilEstudioPatron.objects.filter(activo=True):
+        for patron_perfil in PerfilEstudioPatron.objects.filter(activo=True, estado_revision='APROBADO'):
             nombre_norm = normalizar_texto_clinico(patron_perfil.nombre_perfil)
             disps_norm = [normalizar_texto_clinico(d) for d in (patron_perfil.disparadores or [])]
             if q_norm in nombre_norm or any(q_norm in d or (len(d) >= 3 and d in q_norm) for d in disps_norm):
@@ -76,15 +79,15 @@ class EstudiosViewSet(viewsets.ModelViewSet):
                         learned_ids.add(eid)
 
         if not learned_ids:
-            return base_qs
+            return base_qs[:200]
 
         base_ids = set(base_qs.values_list('id', flat=True))
-        return queryset.filter(id__in=(base_ids | learned_ids)).order_by('nombre')
+        return queryset.filter(id__in=(base_ids | learned_ids)).order_by('nombre')[:200]
 
     def get_permissions(self):
         if self.request.method in permissions.SAFE_METHODS:
-            return [IsAuthenticated()]
-        return [IsJefaRole()]
+            return [IsAuthenticated(), IsAdmisionBoxOrJefa()]
+        return [IsAuthenticated(), IsJefaRole()]
 
     def perform_update(self, serializer):
         estudio = serializer.save()

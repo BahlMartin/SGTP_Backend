@@ -10,11 +10,12 @@ from rest_framework.routers import DefaultRouter
 from rest_framework.permissions import IsAuthenticated
 
 from app.models.patient import Paciente
+from app.models.user import RolPersonal
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
 from app.schemas.patient import PacienteSerializer
 from app.schemas.ticket import TicketHistorialDetailSerializer
-from app.core.permissions import IsAdmisionOrJefa, IsSecretariaOrJefa
-from app.services.audit_service import AuditService
+from app.core.permissions import RolePorAccion
+from app.services.audit_service import AuditService, enmascarar_dni
 from app.services.patient_service import PatientService
 
 
@@ -25,7 +26,24 @@ class PacienteViewSet(viewsets.ModelViewSet):
     """
     queryset = Paciente.objects.all().order_by('dni')
     serializer_class = PacienteSerializer
-    permission_classes = [IsAuthenticated, IsAdmisionOrJefa]
+    permission_classes = [IsAuthenticated, RolePorAccion]
+    roles_por_accion = {
+        'buscar': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'buscar_por_dni': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'historial': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'retrieve': {RolPersonal.ADMISION, RolPersonal.BOX, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'create': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'update': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'partial_update': {RolPersonal.ADMISION, RolPersonal.JEFA, RolPersonal.ADMIN},
+        'list': {RolPersonal.JEFA, RolPersonal.ADMIN},
+        'destroy': {RolPersonal.JEFA, RolPersonal.ADMIN},
+    }
+
+    @property
+    def throttle_scope(self):
+        if getattr(self, 'action', None) in ('buscar', 'buscar_por_dni', 'list'):
+            return 'busqueda'
+        return None
 
     def list(self, request: Request, *args, **kwargs) -> Response:
         search = request.query_params.get('search')
@@ -50,31 +68,29 @@ class PacienteViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         paciente = serializer.save()
-        dni_str = str(paciente.dni) if paciente.dni else ''
-        enmascarado = f"{dni_str[:2]}.***.{dni_str[-3:]}" if len(dni_str) >= 5 else "***"
+        enmascarado = enmascarar_dni(paciente.dni)
         AuditService.registrar_evento(
             accion=AccionAuditoria.PACIENTE_CREADO,
             usuario=self.request.user,
             resultado=ResultadoAuditoria.EXITO,
-            descripcion=f'Alta de paciente: {paciente.nombre} {paciente.apellidos}',
+            descripcion=f'Alta de paciente #{paciente.pk} (DNI: {enmascarado})',
             entidad_tipo='Paciente',
             entidad_id=paciente.pk,
-            metadata={'dni_enmascarado': enmascarado},
+            metadata={'paciente_id': paciente.pk, 'dni_enmascarado': enmascarado},
             request=self.request
         )
 
     def perform_update(self, serializer):
         paciente = serializer.save()
-        dni_str = str(paciente.dni) if paciente.dni else ''
-        enmascarado = f"{dni_str[:2]}.***.{dni_str[-3:]}" if len(dni_str) >= 5 else "***"
+        enmascarado = enmascarar_dni(paciente.dni)
         AuditService.registrar_evento(
             accion=AccionAuditoria.PACIENTE_EDITADO,
             usuario=self.request.user,
             resultado=ResultadoAuditoria.EXITO,
-            descripcion=f'Actualización de datos de paciente: {paciente.nombre} {paciente.apellidos}',
+            descripcion=f'Actualización de paciente #{paciente.pk} (DNI: {enmascarado})',
             entidad_tipo='Paciente',
             entidad_id=paciente.pk,
-            metadata={'dni_enmascarado': enmascarado},
+            metadata={'paciente_id': paciente.pk, 'dni_enmascarado': enmascarado},
             request=self.request
         )
 
@@ -86,7 +102,6 @@ class PacienteViewSet(viewsets.ModelViewSet):
         detail=False,
         methods=['get'],
         url_path='buscar',
-        permission_classes=[IsAuthenticated, IsAdmisionOrJefa | IsSecretariaOrJefa]
     )
     def buscar(self, request: Request) -> Response:
         """
@@ -118,7 +133,6 @@ class PacienteViewSet(viewsets.ModelViewSet):
         detail=False,
         methods=['post'],
         url_path='buscar-por-dni',
-        permission_classes=[IsAuthenticated, IsAdmisionOrJefa | IsSecretariaOrJefa]
     )
     def buscar_por_dni(self, request: Request) -> Response:
         """Endpoint asistencial directo para verificación de antecedentes en Admisión vía POST."""
@@ -152,7 +166,7 @@ class PacienteViewSet(viewsets.ModelViewSet):
         estudios y profesional/box de atención (AsignacionesBox).
         """
         paciente = self.get_object()
-        tickets = (
+        tickets_qs = (
             paciente.tickets.filter(is_deleted=False)
             .select_related('personal_admision', 'box_actual')
             .prefetch_related(
@@ -162,15 +176,16 @@ class PacienteViewSet(viewsets.ModelViewSet):
             )
             .order_by('-fecha_hora_admision')
         )
+        tickets = list(tickets_qs[:200])
 
         AuditService.registrar_evento(
             accion=AccionAuditoria.HISTORIAL_PACIENTE_CONSULTADO,
             usuario=request.user,
             resultado=ResultadoAuditoria.EXITO,
-            descripcion=f'Consulta de historial asistencial de {paciente.nombre} {paciente.apellidos}',
+            descripcion=f'Consulta de historial asistencial de paciente #{paciente.pk}',
             entidad_tipo='Paciente',
             entidad_id=paciente.pk,
-            metadata={'total_atenciones': tickets.count()},
+            metadata={'paciente_id': paciente.pk, 'total_atenciones': len(tickets)},
             request=request
         )
 

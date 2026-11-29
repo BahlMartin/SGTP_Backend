@@ -61,6 +61,16 @@ class OCRIntegrationTestCase(TestCase):
             defaults={'entrenamiento_habilitado': True},
         )
 
+    def _aprobar_pendientes_ocr(self):
+        EstudioAliasAprendido.objects.filter(estado_revision='PENDIENTE', estudio__isnull=False).update(estado_revision='APROBADO')
+        for cent in EstudioAliasAprendido.objects.filter(estado_revision='PENDIENTE', estudio__isnull=True):
+            EstudioAliasAprendido.objects.filter(texto_patron=cent.texto_patron, estudio__isnull=False).exclude(estado_revision='REVISADO_JEFA').update(estado_revision='DESCARTADO')
+            cent.estado_revision = 'DESCARTADO'
+            cent.save(update_fields=['estado_revision'])
+        RecorteImagenEstudio.objects.filter(estado_revision='PENDIENTE').update(estado_revision='APROBADO')
+        PerfilEstudioPatron.objects.filter(estado_revision='PENDIENTE').update(estado_revision='APROBADO')
+        CoocurrenciaEstudio.objects.filter(estado_revision='PENDIENTE').update(estado_revision='APROBADO')
+
     @patch('requests.post')
     def test_procesamiento_en_memoria_y_fuzzy_matching(self, mock_post):
         """Simula respuesta del microservicio OCR y valida el Fuzzy Matching."""
@@ -106,6 +116,7 @@ class OCRIntegrationTestCase(TestCase):
     def test_deteccion_combo_rutina_por_ids(self):
         """Valida que una frase como 'Rutina completa' active el combo y retorne todos sus estudios_ids."""
         PerfilEstudioPatron.objects.create(
+            estado_revision='APROBADO',
             nombre_perfil="Batería de Rutina Básica",
             disparadores=["rutina completa", "laboratorio de rutina"],
             estudios_ids=[self.estudio_hemo.id, self.estudio_glucemia.id, self.estudio_orina.id],
@@ -155,6 +166,7 @@ class OCRIntegrationTestCase(TestCase):
             estudios_confirmados_ids=payload_feedback['estudios_confirmados_ids'],
             asociaciones_directas=payload_feedback['asociaciones_directas']
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(resp['success'])
 
         # Verificar que se creó el alias aprendido
@@ -203,6 +215,7 @@ class OCRIntegrationTestCase(TestCase):
                 }
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(resp['success'])
         self.assertEqual(resp['alias_procesados'], 1)
 
@@ -233,6 +246,7 @@ class OCRIntegrationTestCase(TestCase):
                 }
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(resp['success'])
         self.assertEqual(resp['baterias_procesadas'], 1)
 
@@ -260,6 +274,7 @@ class OCRIntegrationTestCase(TestCase):
         resp = OCRIntegrationService.registrar_retroalimentacion(
             lineas_descartadas=["Obs: Obra Social IOMA"]
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(resp['success'])
         self.assertEqual(resp['descartados_procesados'], 1)
 
@@ -300,6 +315,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json'
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(feedback_resp.status_code, status.HTTP_200_OK)
 
         # Buscar manualmente por el alias aprendido "curva de azucar"
@@ -337,6 +353,7 @@ class OCRIntegrationTestCase(TestCase):
             ],
             lineas_descartadas=['[Manuscrito a revisar]']
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(resp['success'])
         self.assertEqual(resp['alias_procesados'], 1)
         # El placeholder genérico nunca debe marcarse como ruido global
@@ -397,7 +414,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertIn(est_col.id, ids_siglas)
         self.assertIn(est_tg.id, ids_siglas)
 
-    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
+    @override_settings(OCR_VISION_ENABLED=True, OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
     @patch('requests.post')
     def test_asistente_vision_ia_resuelve_bloque_cursivo_dudoso(self, mock_post):
         """Valida que el conector opcional Gemini resuelva bloques dudosos con recorte sin romper el flujo local."""
@@ -519,7 +536,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertGreaterEqual(sim_shift, 95.0)
         self.assertLess(sim_distinto, 60.0)
 
-    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
+    @override_settings(OCR_VISION_ENABLED=True, OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
     @patch('requests.post')
     def test_endpoint_interpretar_recortes_bajo_demanda_y_memorizacion_posterior(self, mock_post):
         """Valida consulta grupal explícita /app/ocr/interpretar-recortes/ y memorización local al confirmar."""
@@ -612,6 +629,7 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': '[Manuscrito a revisar]', 'estudios_ids': [est_prot.id], 'imagen_muestra': crop_3},
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(fb_resp['success'])
         self.assertEqual(fb_resp['alias_procesados'], 2)
 
@@ -643,16 +661,19 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': 'Hemograma', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_hemo_1}
             ]
         )
+        self._aprobar_pendientes_ocr()
         r2 = OCRIntegrationService.registrar_retroalimentacion(
             renglones_confirmados=[
                 {'texto': 'Hemograma', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_hemo_2}
             ]
         )
+        self._aprobar_pendientes_ocr()
         r3 = OCRIntegrationService.registrar_retroalimentacion(
             renglones_confirmados=[
                 {'texto': 'Hto completo', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_hemo_2}
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(r1['recortes_guardados'], 1)
         self.assertEqual(r2['recortes_guardados'], 1)
         self.assertEqual(r3['recortes_guardados'], 1)
@@ -680,6 +701,7 @@ class OCRIntegrationTestCase(TestCase):
                 }
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(resp_multi['recortes_guardados'], 1)
 
         recorte_multi = RecorteImagenEstudio.objects.filter(firma_visual=vhash_multi).first()
@@ -705,7 +727,7 @@ class OCRIntegrationTestCase(TestCase):
         for r in recs:
             self.assertEqual(r['origen_deteccion'], 'TRAZO_VISUAL')
 
-    @override_settings(OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
+    @override_settings(OCR_VISION_ENABLED=True, OCR_VISION_API_KEY='test-gemini-free-key', OCR_VISION_PROVIDER='gemini', OCR_VISION_MODEL='gemini-3.1-flash-lite')
     @patch('requests.post')
     def test_descarte_visual_vhash_26_grafo_clinico_y_gemini_dual(self, mock_post):
         """Valida descarte por imagen (es_descarte=True), firma 26-hex, poda por grafo y respuesta dual Gemini."""
@@ -719,6 +741,7 @@ class OCRIntegrationTestCase(TestCase):
         fb_desc = OCRIntegrationService.registrar_retroalimentacion(
             recortes_descartados=[{'texto': 'Firma Dr. Perez', 'imagen_muestra': crop_sello}]
         )
+        self._aprobar_pendientes_ocr()
         self.assertGreaterEqual(fb_desc['descartados_procesados'], 1)
         self.assertTrue(RecorteImagenEstudio.objects.filter(firma_visual=vhash_26_a, es_descarte=True).exists())
 
@@ -744,6 +767,7 @@ class OCRIntegrationTestCase(TestCase):
             activo=True
         )
         CoocurrenciaEstudio.objects.create(
+            estado_revision='APROBADO',
             estudio_a_id=est_embarazo.id,
             estudio_b_id=self.estudio_hemo.id,
             veces_juntos=5,
@@ -858,6 +882,7 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': 'Firma Medica', 'imagen_muestra': crop_firma_desc}
             ],
         )
+        self._aprobar_pendientes_ocr()
 
         # Mismo trazo 'Glucemia' con variación debe recuperar Glucemia y su imagen histórica
         mapeo_ok = OCRIntegrationService.mapear_textos_con_estudios(
@@ -929,6 +954,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_resp.status_code, status.HTTP_200_OK)
 
         scan_resp = client.post(
@@ -981,6 +1007,7 @@ class OCRIntegrationTestCase(TestCase):
             imagen_muestra=crop_orina_alias,
         )
         PerfilEstudioPatron.objects.create(
+            estado_revision='APROBADO',
             nombre_perfil='Combo Renal Especial',
             disparadores=['perfil renal especial'],
             estudios_ids=[self.estudio_glucemia.id, self.estudio_orina.id],
@@ -1016,6 +1043,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_resp.status_code, status.HTTP_200_OK)
 
         recortes_validos = list(RecorteImagenEstudio.objects.filter(es_descarte=False).order_by('id'))
@@ -1117,9 +1145,10 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
 
-        rec_hemo = RecorteImagenEstudio.objects.get(imagen_muestra=crop_hemo_base)
-        rec_gluc = RecorteImagenEstudio.objects.get(imagen_muestra=crop_gluc_base)
+        rec_hemo = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_hemo_base))
+        rec_gluc = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_gluc_base))
 
         def _scan_score(crop_query, rec_id):
             resp = client.post(
@@ -1155,6 +1184,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_mal_1.status_code, status.HTTP_200_OK)
         self.assertEqual(fb_mal_1.json()['trazos_evaluados_mal'], 1)
         self.assertEqual(fb_mal_1.json()['trazos_evaluados_bien'], 0)
@@ -1178,6 +1208,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_mal_3.status_code, status.HTTP_200_OK)
         self.assertEqual(fb_mal_3.json()['trazos_evaluados_mal'], 3)
         rec_hemo.refresh_from_db()
@@ -1199,6 +1230,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_mal_11.status_code, status.HTTP_200_OK)
         rec_hemo.refresh_from_db()
         self.assertEqual(rec_hemo.votos_negativos, 15)
@@ -1224,6 +1256,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_bien_1.status_code, status.HTTP_200_OK)
         self.assertEqual(fb_bien_1.json()['trazos_evaluados_bien'], 1)
         rec_gluc.refresh_from_db()
@@ -1244,6 +1277,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         rec_gluc.refresh_from_db()
         self.assertEqual(rec_gluc.votos_positivos, 5)
 
@@ -1275,7 +1309,8 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
-        rec_h = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h)
+        self._aprobar_pendientes_ocr()
+        rec_h = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h))
 
         # Escaneo previo de Q: H coincide inicialmente
         scan_q_before = client.post(
@@ -1311,6 +1346,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_mal.status_code, status.HTTP_200_OK)
         self.assertEqual(
             FeedbackComparacionTrazo.objects.filter(recorte_historico=rec_h, es_correcto=False).count(),
@@ -1380,11 +1416,12 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
 
-        rec_h1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h1)
-        rec_h2 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h2)
-        rec_h3 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h3)
-        rec_o1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_o1)
+        rec_h1 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h1))
+        rec_h2 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h2))
+        rec_h3 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h3))
+        rec_o1 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_o1))
 
         # Reforzar reputación positiva de Hemograma y penalizar el trazo aislado de Orina
         client.post(
@@ -1402,6 +1439,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
 
         scan_resp = client.post(
             '/app/ocr/escanear-receta/',
@@ -1434,6 +1472,7 @@ class OCRIntegrationTestCase(TestCase):
         client = self._crear_cliente_ocr(email='calibracion_ocr@hospital.local', dni=99110005)
         crop_cal = self._build_handwritten_webp('Hemograma', thickness=2, scale=1.0)
         rec_cal = RecorteImagenEstudio.objects.create(
+            estado_revision='APROBADO',
             firma_visual='',
             texto_detectado='Hemograma',
             imagen_muestra=crop_cal,
@@ -1479,6 +1518,7 @@ class OCRIntegrationTestCase(TestCase):
                 },
                 format='json',
             )
+            self._aprobar_pendientes_ocr()
         self.assertEqual(resp_1.status_code, status.HTTP_200_OK)
         d1 = resp_1.json()
         self.assertEqual(d1['trazos_evaluados_bien'], 5)
@@ -1505,16 +1545,28 @@ class OCRIntegrationTestCase(TestCase):
                 {'evaluaciones_trazos': [_eval_payload(True) for _ in range(3)]},
                 format='json',
             )
+            self._aprobar_pendientes_ocr()
         self.assertEqual(resp_2.status_code, status.HTTP_200_OK)
         self.assertFalse(resp_2.json()['pesos_calibrados'])
 
-        # Paso 3: +1 Mal -> 8 Bien + 4 Mal = 12 votos (>= 12 y >= 4 pos y >= 4 neg) -> CALIBRA
+        # Paso 3: +1 Mal desde un segundo usuario distinto -> 8 Bien + 4 Mal = 12 votos -> CALIBRA
+        user_2 = Personal.objects.create_user(
+            dni='99110089',
+            matricula='MP-CAL2',
+            email='admision.cal2@hospital.local',
+            password='PasswordSeguro123!',
+            nombre='Ana',
+            apellidos='Perez',
+            rol=RolPersonal.ADMISION,
+        )
+        client.force_authenticate(user=user_2)
         with self.captureOnCommitCallbacks(execute=True):
             resp_3 = client.post(
                 '/app/ocr/retroalimentar/',
                 {'evaluaciones_trazos': [_eval_payload(False)]},
                 format='json',
             )
+            self._aprobar_pendientes_ocr()
         self.assertEqual(resp_3.status_code, status.HTTP_200_OK)
         d3 = resp_3.json()
         self.assertEqual(d3['trazos_evaluados_bien'], 0)
@@ -1560,8 +1612,9 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_setup.status_code, status.HTTP_200_OK)
-        rec_saved = RecorteImagenEstudio.objects.get(imagen_muestra=crop_gluc_saved)
+        rec_saved = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_gluc_saved))
 
         # La imagen crop_gluc_other ('Gluc') es visualmente muy distinta (< 80% Paso 0),
         # pero el texto 'Glucemia' dispara el alias aprendido en el Paso 2.
@@ -1605,6 +1658,7 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_mal.status_code, status.HTTP_200_OK)
         self.assertEqual(fb_mal.json()['trazos_evaluados_mal'], 1)
         rec_saved.refresh_from_db()
@@ -1633,6 +1687,7 @@ class OCRIntegrationTestCase(TestCase):
             imagen_muestra=crop_legacy_alias,
         )
         PerfilEstudioPatron.objects.create(
+            estado_revision='APROBADO',
             nombre_perfil='Chequeo Prequirurgico Z2',
             disparadores=['chequeo prequirurgico z2'],
             estudios_ids=[self.estudio_hemo.id, self.estudio_glucemia.id],
@@ -1647,10 +1702,11 @@ class OCRIntegrationTestCase(TestCase):
 
         # Ejecutar una segunda vez debe ser 100% idempotente
         mig_0021.backfill_recortes_historicos(apps, None)
+        self._aprobar_pendientes_ocr()
         self.assertEqual(RecorteImagenEstudio.objects.count(), 2)
 
-        rec_alias = RecorteImagenEstudio.objects.get(imagen_muestra=crop_legacy_alias)
-        rec_combo = RecorteImagenEstudio.objects.get(imagen_muestra=crop_legacy_combo)
+        rec_alias = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_legacy_alias))
+        rec_combo = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_legacy_combo))
         self.assertEqual(
             list(RecorteEstudio.objects.filter(recorte=rec_alias).values_list('estudio_id', flat=True)),
             [self.estudio_orina.id],
@@ -1850,6 +1906,7 @@ class OCRIntegrationTestCase(TestCase):
             self.assertNotIn(dist.id, ids_sug)
 
     @override_settings(
+        OCR_VISION_ENABLED=True,
         OCR_VISION_API_KEY='test-gemini-3x-key',
         OCR_VISION_PROVIDER='gemini',
         OCR_VISION_MODEL='gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash',
@@ -2005,6 +2062,7 @@ class OCRIntegrationTestCase(TestCase):
             self.assertIn(expected_model, res_timeout_all['error_ia'])
 
     @override_settings(
+        OCR_VISION_ENABLED=True,
         OCR_VISION_API_KEY='test-gemini-3x-key',
         OCR_VISION_PROVIDER='gemini',
         OCR_VISION_MODEL='gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash',
@@ -2154,6 +2212,7 @@ class OCRIntegrationTestCase(TestCase):
             {'renglones_confirmados': confirmados},
             format='json',
         )
+        self._aprobar_pendientes_ocr()
         self.assertEqual(fb_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(RecorteImagenEstudio.objects.filter(es_descarte=False).count(), 8)
 
@@ -2191,8 +2250,9 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
-        rec_gluc = RecorteImagenEstudio.objects.get(imagen_muestra=crop_gluc)
-        rec_hemo = RecorteImagenEstudio.objects.get(imagen_muestra=crop_hemo)
+        self._aprobar_pendientes_ocr()
+        rec_gluc = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_gluc))
+        rec_hemo = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_hemo))
 
         with patch.object(
             VisualMatcherService,
@@ -2258,11 +2318,12 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
-        rec_h1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h1)
-        rec_h2 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h2)
-        rec_g1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_g1)
-        rec_u1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_u1)
-        rec_ruido = RecorteImagenEstudio.objects.get(imagen_muestra=crop_ruido)
+        self._aprobar_pendientes_ocr()
+        rec_h1 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h1))
+        rec_h2 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h2))
+        rec_g1 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_g1))
+        rec_u1 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_u1))
+        rec_ruido = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_ruido))
 
         det_dummy = {'hog_cos': 0.45, 'chamfer_sim': 0.46, 'min_zone_chamfer': 0.40, 'ncc_sim': 0.35, 'ar_diff': 0.15}
         with patch.object(
@@ -2330,7 +2391,8 @@ class OCRIntegrationTestCase(TestCase):
             },
             format='json',
         )
-        rec_h1 = RecorteImagenEstudio.objects.get(imagen_muestra=crop_h1)
+        self._aprobar_pendientes_ocr()
+        rec_h1 = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_h1))
 
         resp_full = client.post(
             '/app/ocr/escanear-receta/',
@@ -2395,7 +2457,7 @@ class OCRIntegrationTestCase(TestCase):
         )
         self.assertEqual(resp_retro_locked.status_code, status.HTTP_200_OK)
         self.assertTrue(resp_retro_locked.json().get('entrenamiento_omitido'))
-        self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_muestra=crop_lock).count(), 0)
+        self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_lock)).count(), 0)
         self.assertEqual(EstudioAliasAprendido.objects.filter(texto_patron='hemolocktest').count(), 0)
 
         # 4. Jefa habilita el modo entrenamiento y queda auditado; payload no booleano retorna 400 DATOS_INVALIDOS
@@ -2465,7 +2527,7 @@ class OCRIntegrationTestCase(TestCase):
         )
         self.assertEqual(resp_retro_ok.status_code, status.HTTP_200_OK)
         self.assertFalse(resp_retro_ok.json().get('entrenamiento_omitido', False))
-        self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_muestra=crop_lock).count(), 1)
+        self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_lock)).count(), 1)
         self.assertEqual(EstudioAliasAprendido.objects.filter(texto_patron='hemolocktest').count(), 1)
 
         # 6. Jefa vuelve a bloquearlo vía PUT y también emite evento on_commit
@@ -2522,6 +2584,7 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': '[Manuscrito a revisar]', 'estudios_ids': [self.estudio_glucemia.id], 'imagen_muestra': crop_strong}
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(fb_strong['success'])
 
         mapeo_strong = OCRIntegrationService.mapear_textos_con_estudios(
@@ -2547,8 +2610,9 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': '[Manuscrito a revisar]', 'estudios_ids': [self.estudio_orina.id], 'imagen_muestra': crop_sec}
             ]
         )
+        self._aprobar_pendientes_ocr()
         self.assertTrue(fb_sec['success'])
-        rec_sec_obj = RecorteImagenEstudio.objects.get(imagen_muestra=crop_sec)
+        rec_sec_obj = RecorteImagenEstudio.objects.get(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_sec))
 
         det_dummy = {'hog_cos': 0.45, 'chamfer_sim': 0.46, 'min_zone_chamfer': 0.40, 'ncc_sim': 0.35, 'ar_diff': 0.15}
         with patch.object(
@@ -2638,6 +2702,7 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': '[Manuscrito a revisar]', 'estudios_ids': [self.estudio_hemo.id], 'imagen_muestra': crop_hemo}
             ]
         )
+        self._aprobar_pendientes_ocr()
 
         admin_lines = [
             'Braro ide Cirugia General ESPECIALIDAD',
@@ -2733,6 +2798,7 @@ class OCRIntegrationTestCase(TestCase):
                 {'texto': '[Manuscrito a revisar]', 'estudios_ids': [est_esd.id], 'imagen_muestra': crop_esd}
             ]
         )
+        self._aprobar_pendientes_ocr()
 
         mapeo = OCRIntegrationService.mapear_textos_con_estudios(
             textos_detectados=['7-', '-H', 'C C'],
@@ -2802,6 +2868,7 @@ class OCRIntegrationTestCase(TestCase):
         def _crear_recorte(label, est_list):
             crop = self._build_handwritten_webp(label, thickness=2, scale=1.0)
             rec = RecorteImagenEstudio.objects.create(
+                estado_revision='APROBADO',
                 firma_visual='',
                 texto_detectado='[Manuscrito a revisar]',
                 imagen_muestra=crop,
@@ -2830,12 +2897,15 @@ class OCRIntegrationTestCase(TestCase):
         # Co-ocurrencia fuerte entre Hemograma/Glucemia (anclas confiables) y e5 (veces_juntos=30)
         for ancla in (self.estudio_hemo, self.estudio_glucemia):
             CoocurrenciaEstudio.objects.create(
+                estado_revision='APROBADO',
                 estudio_a_id=ancla.id, estudio_b_id=e5.id, veces_juntos=30, indice_afinidad=0.95
             )
             CoocurrenciaEstudio.objects.create(
+                estado_revision='APROBADO',
                 estudio_a_id=e5.id, estudio_b_id=ancla.id, veces_juntos=30, indice_afinidad=0.95
             )
             CoocurrenciaEstudio.objects.create(
+                estado_revision='APROBADO',
                 estudio_a_id=ancla.id, estudio_b_id=e1.id, veces_juntos=10, indice_afinidad=0.85
             )
 

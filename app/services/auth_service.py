@@ -1,10 +1,17 @@
 """
 Capa de Servicios de Autenticación, Auditoría de Intentos y Jerarquía de Creación.
 """
+import hashlib
 import secrets
 from typing import Optional, Dict, Any, Tuple
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.password_validation import validate_password as django_validate_password
+from django.core.cache import cache
 from django.core.exceptions import ValidationError, PermissionDenied
+from django.utils import timezone
 from app.models.user import Personal, RolPersonal, HabilitacionHoraria
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
 from app.services.websocket_notifier import notificar_cambio_estado_personal
@@ -13,35 +20,112 @@ from app.services.audit_service import AuditService
 
 class AuthenticationService:
     """
-    Gestiona el ciclo de vida de credenciales, control de 3 intentos fallidos,
-    desbloqueo administrativo y rescate criptográfico de emergencia.
+    Gestiona el ciclo de vida de credenciales, lockout temporal por (email + IP),
+    desbloqueo administrativo, invalidación activa de sesiones y rescate de emergencia.
     """
+
+    LOGIN_UNIFORM_ERROR = "Credenciales inválidas o usuario no habilitado."
+    LOCKOUT_MAX_ATTEMPTS = 5
+    LOCKOUT_TTL_SECONDS = 15 * 60
+    _DUMMY_HASH: Optional[str] = None
+
+    @classmethod
+    def _get_dummy_hash(cls) -> str:
+        if cls._DUMMY_HASH is None:
+            cls._DUMMY_HASH = make_password('__sgtp_dummy_timing_protection_secret__')
+        return cls._DUMMY_HASH
+
+    @classmethod
+    def _lockout_cache_keys(cls, email: str, ip_cliente: Optional[str]) -> Tuple[str, str]:
+        email_norm = (email or '').strip().lower()
+        ip_norm = (ip_cliente or 'unknown').strip()
+        digest = hashlib.sha256(f"{email_norm}|{ip_norm}".encode('utf-8')).hexdigest()
+        return f"auth:fail:{digest}", f"auth:lock:{digest}"
+
+    @classmethod
+    def invalidar_accesos_usuario(cls, user: Optional[Personal]) -> None:
+        """
+        Invalidación activa de sesión HTTP, WebSockets y boxes asignados
+        cuando se bloquea, elimina o cambia el rol de un usuario.
+        """
+        if not user or not getattr(user, 'pk', None):
+            return
+
+        from django.contrib.sessions.models import Session
+        user_id_str = str(user.pk)
+        try:
+            for sess in Session.objects.filter(expire_date__gt=timezone.now()).iterator():
+                try:
+                    data = sess.get_decoded()
+                    if str(data.get('_auth_user_id', '')) == user_id_str:
+                        sess.delete()
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        try:
+            channel_layer = get_channel_layer()
+            if channel_layer:
+                async_to_sync(channel_layer.group_send)(
+                    f"ws_user_{user.pk}",
+                    {"type": "force_disconnect", "code": 4001},
+                )
+        except Exception:
+            pass
+
+        try:
+            from app.services.triage_service import TriageService
+            TriageService.liberar_boxes_de_personal(user)
+        except Exception:
+            pass
 
     @classmethod
     def autenticar_personal(
         cls,
         email: str,
-        password: str
+        password: str,
+        ip_cliente: Optional[str] = None,
     ) -> Tuple[Optional[Personal], Optional[str]]:
         """
-        Autentica un usuario verificando contraseña (argon2/pbkdf2) e intentos.
-        Retorna (Personal, None) si es exitoso o (None, mensaje_error).
+        Autentica un usuario verificando contraseña, estado activo y lockout temporal por (email + IP).
+        Retorna (Personal, None) si es exitoso o (None, mensaje_uniforme).
         """
         email_limpio = (email or '').strip()
+        fail_key, lock_key = cls._lockout_cache_keys(email_limpio, ip_cliente)
+
+        if cache.get(lock_key):
+            check_password(password or '', cls._get_dummy_hash())
+            AuditService.registrar_evento(
+                accion=AccionAuditoria.LOGIN_FALLIDO,
+                email_intentado=email_limpio,
+                resultado=ResultadoAuditoria.DENEGADO,
+                descripcion='Intento de acceso durante lockout temporal por (email + IP)',
+                metadata={'motivo': 'Lockout temporal en caché'}
+            )
+            return None, cls.LOGIN_UNIFORM_ERROR
+
         try:
             user = Personal.objects.get(email__iexact=email_limpio)
         except Personal.DoesNotExist:
+            # Mitigar timing side-channel ejecutando verificación contra hash dummy
+            check_password(password or '', cls._get_dummy_hash())
+            fails = (cache.get(fail_key) or 0) + 1
+            cache.set(fail_key, fails, cls.LOCKOUT_TTL_SECONDS)
+            if fails >= cls.LOCKOUT_MAX_ATTEMPTS:
+                cache.set(lock_key, 1, cls.LOCKOUT_TTL_SECONDS)
             AuditService.registrar_evento(
                 accion=AccionAuditoria.LOGIN_FALLIDO,
                 email_intentado=email_limpio,
                 resultado=ResultadoAuditoria.FALLO,
-                descripcion='Intento de inicio de sesión con usuario inexistente',
+                descripcion='Intento de inicio de sesión con credenciales inválidas',
                 metadata={'motivo': 'Usuario no encontrado'}
             )
-            return None, "Credenciales inválidas o usuario inexistente."
+            return None, cls.LOGIN_UNIFORM_ERROR
 
-        # Si el usuario ya se encuentra bloqueado
+        # Si el usuario fue deshabilitado administrativamente
         if not user.activo:
+            check_password(password or '', cls._get_dummy_hash())
             AuditService.registrar_evento(
                 accion=AccionAuditoria.LOGIN_FALLIDO,
                 usuario=user,
@@ -49,41 +133,34 @@ class AuthenticationService:
                 descripcion='Intento de acceso con cuenta deshabilitada o bloqueada',
                 metadata={'motivo': 'Cuenta bloqueada o inactiva'}
             )
-            return None, (
-                "Cuenta deshabilitada o bloqueada por alcanzar el límite de intentos fallidos. "
-                "Contacte a la Jefa de Laboratorio y/o Secretaría para su desbloqueo."
-            )
+            return None, cls.LOGIN_UNIFORM_ERROR
 
         # Validación de contraseña
         if not user.check_password(password):
-            bloqueado = user.registrar_intento_fallido()
-            notificar_cambio_estado_personal(
-                user,
-                accion='BLOQUEO_AUTOMATICO' if bloqueado else 'INTENTO_FALLIDO'
-            )
-            if bloqueado:
+            fails = (cache.get(fail_key) or 0) + 1
+            cache.set(fail_key, fails, cls.LOCKOUT_TTL_SECONDS)
+            if fails >= cls.LOCKOUT_MAX_ATTEMPTS:
+                cache.set(lock_key, 1, cls.LOCKOUT_TTL_SECONDS)
                 AuditService.registrar_evento(
                     accion=AccionAuditoria.CUENTA_BLOQUEADA_AUTO,
                     usuario=user,
                     resultado=ResultadoAuditoria.FALLO,
-                    descripcion='Cuenta bloqueada por alcanzar 3 intentos fallidos consecutivos',
-                    metadata={'intento': 3, 'motivo': '3 fallos consecutivos'}
+                    descripcion='Lockout temporal activado tras 5 intentos fallidos desde la misma IP',
+                    metadata={'intentos': fails, 'ttl_segundos': cls.LOCKOUT_TTL_SECONDS}
                 )
-                return None, (
-                    "Ha alcanzado 3 intentos fallidos consecutivos de inicio de sesión. "
-                    "Por políticas de seguridad, su cuenta ha sido bloqueada automáticamente."
+            else:
+                AuditService.registrar_evento(
+                    accion=AccionAuditoria.LOGIN_FALLIDO,
+                    usuario=user,
+                    resultado=ResultadoAuditoria.FALLO,
+                    descripcion=f'Contraseña incorrecta (intento {fails} de {cls.LOCKOUT_MAX_ATTEMPTS})',
+                    metadata={'intento': fails}
                 )
-            intentos_restantes = max(0, 3 - user.cant_intentos)
-            AuditService.registrar_evento(
-                accion=AccionAuditoria.LOGIN_FALLIDO,
-                usuario=user,
-                resultado=ResultadoAuditoria.FALLO,
-                descripcion=f'Contraseña incorrecta (intento {user.cant_intentos} de 3)',
-                metadata={'intento': user.cant_intentos, 'restantes': intentos_restantes}
-            )
-            return None, f"Contraseña incorrecta. Le restan {intentos_restantes} intento(s) antes del bloqueo de la cuenta."
+            return None, cls.LOGIN_UNIFORM_ERROR
 
-        # Login exitoso: restablecer contador de intentos fallidos
+        # Login exitoso: limpiar lockout en caché y contador heredado si existía
+        cache.delete(fail_key)
+        cache.delete(lock_key)
         tenia_intentos_previos = (user.cant_intentos or 0) > 0
         user.resetear_intentos()
         if tenia_intentos_previos:
@@ -105,7 +182,10 @@ class AuthenticationService:
         solicitante: Personal
     ) -> Personal:
         """
-        Desbloqueo manual permitido exclusivamente para roles: Jefa, Admin o Secretaria.
+        Desbloqueo manual con jerarquía estricta:
+        - Admin: cualquier rol.
+        - Jefa: Admision, Box y Secretaria (no Admin/Jefa).
+        - Secretaria: exclusivamente Admision y Box.
         """
         if solicitante.rol not in [RolPersonal.ADMIN, RolPersonal.JEFA, RolPersonal.SECRETARIA]:
             AuditService.registrar_evento(
@@ -122,6 +202,16 @@ class AuthenticationService:
         except Personal.DoesNotExist:
             raise ValidationError(f"Personal con ID {id_personal} no encontrado.")
 
+        if solicitante.rol == RolPersonal.JEFA and personal.rol in [RolPersonal.ADMIN, RolPersonal.JEFA]:
+            raise PermissionDenied(
+                "Restricción RBAC: La Jefa no puede desbloquear cuentas de Administrador o Jefatura."
+            )
+        if solicitante.rol == RolPersonal.SECRETARIA and personal.rol not in [RolPersonal.ADMISION, RolPersonal.BOX]:
+            raise PermissionDenied(
+                "Restricción RBAC: Secretaría solo puede desbloquear cuentas de Admisión o Box."
+            )
+
+        intentos_previos = personal.cant_intentos
         personal.desbloquear()
         notificar_cambio_estado_personal(personal, accion='DESBLOQUEADO')
 
@@ -134,7 +224,7 @@ class AuthenticationService:
             entidad_id=personal.pk,
             cambios=[
                 {'campo': 'Estado de cuenta', 'antes': 'Bloqueada', 'despues': 'Activa'},
-                {'campo': 'Intentos fallidos', 'antes': str(personal.cant_intentos), 'despues': '0'}
+                {'campo': 'Intentos fallidos', 'antes': str(intentos_previos), 'despues': '0'}
             ],
             metadata={'usuario_desbloqueado': personal.email, 'rol': personal.rol}
         )
@@ -185,16 +275,18 @@ class AuthenticationService:
     def autodesbloqueo_emergencia(
         cls,
         email: str,
-        token_emergencia: str
+        token_emergencia: str,
+        ip_cliente: Optional[str] = None,
     ) -> Personal:
         """
         Mecanismo seguro de autodesbloqueo de emergencia con token criptográfico.
         Reservado estrictamente para los roles 'Admin' y 'Jefa'.
-        El token secreto se obtiene únicamente desde el .env.
+        Responde con error uniforme ante fallos para prevenir enumeración de usuarios/roles.
         """
+        mensaje_denegado = "No se pudo completar el desbloqueo de emergencia."
         secreto_configurado = getattr(settings, 'EMERGENCY_UNLOCK_SECRET_TOKEN', None)
         if not secreto_configurado or not token_emergencia:
-            raise PermissionDenied("El servicio de desbloqueo de emergencia no está configurado.")
+            raise PermissionDenied(mensaje_denegado)
 
         # Comparación en tiempo constante para mitigar ataques de temporización (timing attacks)
         if not secrets.compare_digest(token_emergencia.strip(), secreto_configurado.strip()):
@@ -205,12 +297,12 @@ class AuthenticationService:
                 descripcion='Intento de autodesbloqueo de emergencia con token inválido',
                 metadata={'email': email}
             )
-            raise PermissionDenied("Token criptográfico de emergencia inválido.")
+            raise PermissionDenied(mensaje_denegado)
 
         try:
             personal = Personal.objects.get(email__iexact=email.strip())
         except Personal.DoesNotExist:
-            raise ValidationError("Usuario no encontrado.")
+            raise PermissionDenied(mensaje_denegado)
 
         # Exclusivo para 'Admin' o 'Jefa'
         if personal.rol not in [RolPersonal.ADMIN, RolPersonal.JEFA]:
@@ -221,11 +313,13 @@ class AuthenticationService:
                 descripcion=f'Intento de autodesbloqueo con rol no autorizado ({personal.rol})',
                 metadata={'rol': personal.rol}
             )
-            raise PermissionDenied(
-                "El desbloqueo de emergencia está restringido exclusivamente a los roles 'Admin' y 'Jefa'."
-            )
+            raise PermissionDenied(mensaje_denegado)
 
         personal.desbloquear()
+        if ip_cliente:
+            fail_key, lock_key = cls._lockout_cache_keys(personal.email, ip_cliente)
+            cache.delete(fail_key)
+            cache.delete(lock_key)
         notificar_cambio_estado_personal(personal, accion='DESBLOQUEO_EMERGENCIA')
 
         AuditService.registrar_evento(
@@ -269,6 +363,7 @@ class AuthenticationService:
         dias_laborales = datos.pop('dias_laborales', [0, 1, 2, 3, 4])
         user = Personal(**datos)
         if password:
+            django_validate_password(password, user=user)
             user.set_password(password)
         else:
             user.set_unusable_password()

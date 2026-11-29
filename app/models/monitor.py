@@ -48,6 +48,16 @@ class ConfiguracionMonitores(models.Model):
         default=1,
         verbose_name="Versión de Token del Monitor de Box"
     )
+    clave_totem_hash = models.CharField(
+        max_length=256,
+        blank=True,
+        default='',
+        verbose_name="Hash de Clave del Tótem"
+    )
+    token_version_totem = models.PositiveIntegerField(
+        default=1,
+        verbose_name="Versión de Token del Tótem"
+    )
     intentos_fallidos_box = models.PositiveSmallIntegerField(
         default=0,
         verbose_name="Intentos Fallidos Consecutivos en Monitor de Box"
