@@ -227,11 +227,8 @@ class TriageService:
             err.code = 'invalid_state'
             raise err
 
-        ticket = (
-            Ticket.objects.select_for_update()
-            .select_related('paciente', 'personal_admision', 'box_actual')
-            .get(pk=asignacion.ticket_id, is_deleted=False)
-        )
+        # Lock ONLY Ticket row without nullable outer joins (PostgreSQL FOR UPDATE constraint)
+        ticket = Ticket.objects.select_for_update().get(pk=asignacion.ticket_id, is_deleted=False)
         if ticket.estado != EstadoTicket.EN_ATENCION:
             err = ValidationError(
                 f"El ticket {ticket.num_totem} no está En Atención (estado: {ticket.estado}).",
@@ -261,10 +258,14 @@ class TriageService:
                 err.retry_after = retry_after
                 raise err
 
-        ticket.intentos_llamado = int(ticket.intentos_llamado or 0) + 1
+        ticket.intentos_llamado = max(1, int(ticket.intentos_llamado or 0)) + 1
         ticket.ultimo_llamado_at = ahora
         ticket.save(update_fields=['intentos_llamado', 'ultimo_llamado_at'])
 
+        ticket = (
+            Ticket.objects.select_related('paciente', 'personal_admision', 'box_actual')
+            .get(pk=ticket.pk)
+        )
         return ticket, box
 
     @classmethod

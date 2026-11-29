@@ -159,7 +159,7 @@ class PushService:
                 subscription_info=subscription_info,
                 data=payload_json,
                 vapid_private_key=vapid_private_key,
-                vapid_claims=vapid_claims,
+                vapid_claims=dict(vapid_claims),
                 timeout=cls.TIMEOUT_SECONDS,
             )
         except WebPushException as exc:

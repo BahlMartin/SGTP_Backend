@@ -1,11 +1,19 @@
+import base64
 from datetime import timedelta
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from channels.testing import WebsocketCommunicator
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.management import call_command
+from django.db import connection
 from django.test import TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from pywebpush import WebPushException
 from rest_framework import status
@@ -529,6 +537,99 @@ class TestRecallsAndMonitorsAPI(TestCase):
         output_text = out.getvalue()
         self.assertIn('VAPID_PUBLIC_KEY=', output_text)
         self.assertIn('VAPID_PRIVATE_KEY=', output_text)
+
+    def test_box_recall_no_outer_join_for_update_and_legacy_zero_floor(self):
+        ticket = self._crear_ticket('Ext-20')
+        self.client.force_authenticate(user=self.tecnico)
+        self.client.post(f'/app/boxes/{self.box2.id}/tomar-box/')
+        TriageService.llamar_siguiente_paciente(self.box2.id, self.tecnico, ticket_id=ticket.id_ticket)
+
+        # 1 -> 2 -> 3 -> 400 sin LEFT OUTER JOIN en el lock de sgtp_ticket
+        Ticket.objects.filter(pk=ticket.pk).update(ultimo_llamado_at=timezone.now() - timedelta(seconds=6))
+        with CaptureQueriesContext(connection) as ctx:
+            tk2, _ = TriageService.rellamar_paciente_box(self.box2.id, self.tecnico)
+        self.assertEqual(tk2.intentos_llamado, 2)
+
+        ticket_lock_queries = [
+            q['sql'] for q in ctx.captured_queries
+            if 'FROM "sgtp_ticket"' in q['sql'] and 'UPDATE' not in q['sql']
+        ]
+        # La primera consulta sobre sgtp_ticket (la del lock) no debe tener LEFT OUTER JOIN con sgtp_box
+        self.assertTrue(len(ticket_lock_queries) >= 1)
+        self.assertNotIn('LEFT OUTER JOIN', ticket_lock_queries[0])
+
+        Ticket.objects.filter(pk=ticket.pk).update(ultimo_llamado_at=timezone.now() - timedelta(seconds=6))
+        tk3, _ = TriageService.rellamar_paciente_box(self.box2.id, self.tecnico)
+        self.assertEqual(tk3.intentos_llamado, 3)
+
+        Ticket.objects.filter(pk=ticket.pk).update(ultimo_llamado_at=timezone.now() - timedelta(seconds=6))
+        with self.assertRaises(DjangoValidationError) as exc_ctx:
+            TriageService.rellamar_paciente_box(self.box2.id, self.tecnico)
+        self.assertEqual(getattr(exc_ctx.exception, 'code', None), 'max_recalls_reached')
+
+        # Ticket legado (pre-migración) con intentos_llamado=0 debe saltar a 2
+        Ticket.objects.filter(pk=ticket.pk).update(
+            intentos_llamado=0,
+            ultimo_llamado_at=timezone.now() - timedelta(seconds=6),
+        )
+        tk_legacy, _ = TriageService.rellamar_paciente_box(self.box2.id, self.tecnico)
+        self.assertEqual(tk_legacy.intentos_llamado, 2)
+
+        # TurnoRecepcion legado con intentos_llamado=0 debe saltar a 2
+        turno = ReceptionService.emitir_turno('33445566', 'G')
+        ReceptionService.llamar_turno(turno.id)
+        TurnoRecepcion.objects.filter(pk=turno.pk).update(
+            intentos_llamado=0,
+            ultimo_llamado_at=timezone.now() - timedelta(seconds=6),
+        )
+        turno_legacy = ReceptionService.rellamar_turno(turno.id)
+        self.assertEqual(turno_legacy.intentos_llamado, 2)
+
+    def test_push_service_signs_valid_vapid_headers_and_snapshot_exposes_key(self):
+        # Verificar que snapshot público expone exactamente settings.VAPID_PUBLIC_KEY
+        snap = MonitorService.obtener_snapshot_publico()
+        self.assertEqual(snap['vapid_public_key'], str(getattr(settings, 'VAPID_PUBLIC_KEY', '') or '').strip())
+        self.assertTrue(len(snap['vapid_public_key']) > 0)
+
+        # Generar suscripción ECDH P-256 válida para que pywebpush cifre y firme end-to-end
+        sub_priv = ec.generate_private_key(ec.SECP256R1())
+        raw_p256dh = sub_priv.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        p256dh_b64 = base64.urlsafe_b64encode(raw_p256dh).rstrip(b'=').decode('ascii')
+        auth_b64 = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b'=').decode('ascii')
+
+        sub = PushService.suscribir(
+            numero_llamado='Ext-11',
+            endpoint='https://fcm.googleapis.com/fcm/send/fake-device-token',
+            p256dh=p256dh_b64,
+            auth=auth_b64,
+        )
+        payload = PushService.construir_payload('Ext-11', 'box', box_numero=2, intentos=1, estado='En Atencion')
+
+        mock_post_resp = MagicMock()
+        mock_post_resp.status_code = 201
+        mock_post_resp.reason = 'Created'
+        mock_post_resp.text = ''
+        mock_post_resp.headers = {}
+
+        with patch('requests.post', return_value=mock_post_resp) as mock_post:
+            PushService._enviar_uno(
+                {'id': sub.id, 'endpoint': sub.endpoint, 'p256dh': sub.p256dh, 'auth': sub.auth},
+                json.dumps(payload),
+                settings.VAPID_PRIVATE_KEY,
+                {'sub': settings.VAPID_SUBJECT},
+            )
+
+        self.assertEqual(mock_post.call_count, 1)
+        call_kwargs = mock_post.call_args.kwargs
+        headers = call_kwargs['headers']
+        self.assertIn('Authorization', headers)
+        self.assertTrue(headers['Authorization'].startswith('vapid t='))
+        self.assertIn(',k=', headers['Authorization'])
+        self.assertEqual(headers.get('Content-Encoding'), 'aes128gcm')
+        self.assertIsInstance(call_kwargs.get('data'), (bytes, bytearray))
 
 
 class TestMonitorWebSockets(TransactionTestCase):

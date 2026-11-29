@@ -513,7 +513,7 @@ class ReceptionService:
                 err.retry_after = retry_after
                 raise err
 
-        turno.intentos_llamado = int(turno.intentos_llamado or 0) + 1
+        turno.intentos_llamado = max(1, int(turno.intentos_llamado or 0)) + 1
         turno.ultimo_llamado_at = ahora
         turno.save(update_fields=['intentos_llamado', 'ultimo_llamado_at', 'updated_at'])
 
