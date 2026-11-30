@@ -269,7 +269,7 @@ REST_FRAMEWORK = {
         'ocr_ia': '10/min',
         'ping': '120/min',
     },
-    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'DEFAULT_PAGINATION_CLASS': 'app.core.pagination.RelativePageNumberPagination',
     'PAGE_SIZE': 50,
 }
 

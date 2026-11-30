@@ -28,7 +28,7 @@ from rest_framework.request import Request
 
 from rest_framework.response import Response
 
-from rest_framework.pagination import PageNumberPagination
+from app.core.pagination import RelativePageNumberPagination
 
 from rest_framework.permissions import IsAuthenticated
 
@@ -63,7 +63,7 @@ XLSX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml
 
 
 
-class AuditoriaPagination(PageNumberPagination):
+class AuditoriaPagination(RelativePageNumberPagination):
 
     page_size = 50
 
