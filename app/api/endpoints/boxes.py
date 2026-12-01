@@ -41,6 +41,7 @@ from app.models.audit import AccionAuditoria, ResultadoAuditoria, CategoriaAudit
 from app.core.permissions import RolePorAccion, IsJefaRole
 from app.services.ticket_service import TicketService
 from app.services.monitor_service import MonitorService
+from app.services.push_service import PushService
 
 
 def _extraer_traza_paciente(ticket: Ticket | None) -> tuple[str, str, int | None]:
@@ -644,6 +645,7 @@ class BoxViewSet(viewsets.ModelViewSet):
                 async_to_sync(channel_layer.group_send)('sgtp_queue_live', cerrar_payload)
 
             MonitorService.notificar_estado_box(ticket_instancia, box)
+            PushService.eliminar_suscripciones_turno(ticket_instancia.num_totem)
 
             if channel_layer:
 

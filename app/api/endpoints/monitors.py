@@ -150,6 +150,21 @@ class PushSuscribirView(APIView):
         if not numero_norm:
             return Response({'error': 'Número de llamado inválido.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        inicio_hoy, fin_hoy = MonitorService._rango_dia_local()
+        tickets_hoy = Ticket.objects.filter(
+            fecha_hora_admision__range=(inicio_hoy, fin_hoy),
+            is_deleted=False,
+            num_totem__iexact=numero_norm,
+        )
+        tiene_activo = tickets_hoy.filter(
+            estado__in=[EstadoTicket.PENDIENTE, EstadoTicket.EN_ATENCION]
+        ).exists()
+        if not tiene_activo and tickets_hoy.filter(estado=EstadoTicket.FINALIZADO).exists():
+            return Response(
+                {'detail': 'Este turno ya finalizó su atención.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
             sub = PushService.suscribir(
                 numero_llamado=numero_norm,

@@ -110,6 +110,19 @@ class PushService:
         return deleted_count
 
     @classmethod
+    def eliminar_suscripciones_turno(cls, numero_llamado: str, fecha_ref=None) -> int:
+        hoy = fecha_ref or timezone.localdate()
+        cls.limpiar_suscripciones_antiguas(hoy)
+        numero_norm = _normalizar_numero_push(numero_llamado)
+        if not numero_norm:
+            return 0
+        deleted_count, _ = SuscripcionPushTurno.objects.filter(
+            fecha=hoy,
+            numero_llamado=numero_norm,
+        ).delete()
+        return deleted_count
+
+    @classmethod
     def suscribir(
         cls,
         numero_llamado: str,
@@ -283,6 +296,7 @@ class PushService:
             return
 
         hoy = timezone.localdate()
+        cls.limpiar_suscripciones_antiguas(hoy)
         subs = list(
             SuscripcionPushTurno.objects.filter(
                 fecha=hoy,
