@@ -88,6 +88,11 @@ class TriageService:
                 f"El Box {box.numero} se encuentra fuera de servicio. Solicite a la Jefa de Laboratorio su habilitación para llamar pacientes."
             )
 
+        if box.estado == EstadoBox.EN_PAUSA:
+            raise ValidationError(
+                "El box está en pausa. Cambie su estado a Disponible para llamar pacientes."
+            )
+
         if box.estado == EstadoBox.EN_ATENCION:
             raise ValidationError(
                 f"El Box {box.numero} ya se encuentra en atención. Debe finalizar la atención actual antes de llamar."

@@ -7,7 +7,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
@@ -164,10 +164,20 @@ class BoxViewSet(viewsets.ModelViewSet):
                     "Solo la Jefa de Laboratorio puede habilitar o poner fuera de servicio un box."
                 )
 
+        if (
+            estado_anterior == EstadoBox.EN_ATENCION
+            and nuevo_estado != EstadoBox.EN_ATENCION
+            and instance is not None
+            and AsignacionesBox.objects.filter(box=instance, fecha_hora_final__isnull=True).exists()
+        ):
+            raise DRFValidationError({
+                'detail': 'No puede cambiar el estado del box mientras tiene un paciente en atención. Finalice o cancele la atención actual primero.'
+            })
+
         box = serializer.save()
 
-        # Si un técnico pone el box en disponible y no tenía personal asignado, vincularlo liberando otros boxes
-        if box.estado == EstadoBox.DISPONIBLE and es_rol_box:
+        # Si un técnico pone el box en disponible o en pausa, vincularlo liberando otros boxes
+        if box.estado in (EstadoBox.DISPONIBLE, EstadoBox.EN_PAUSA) and es_rol_box:
             Box.objects.filter(personal_actual=user).exclude(pk=box.pk).update(personal_actual=None)
             if box.personal_actual != user:
                 box.personal_actual = user
