@@ -2,6 +2,7 @@
 Variables de contexto y resolución de red para auditoría operacional (SGTP).
 Ubicado en core para evitar ciclos de importación entre middlewares y servicios.
 """
+import ipaddress
 import secrets
 from typing import Tuple
 from contextvars import ContextVar
@@ -15,26 +16,53 @@ audit_user_agent: ContextVar[str] = ContextVar('audit_user_agent', default='')
 audit_device_summary: ContextVar[str] = ContextVar('audit_device_summary', default='')
 
 
+def _normalizar_ip_valida(valor: str) -> str:
+    """Valida y normaliza una dirección IPv4/IPv6; retorna cadena vacía si es inválida."""
+    candidato = (valor or '').strip()
+    if not candidato:
+        return ''
+    try:
+        return str(ipaddress.ip_address(candidato))
+    except ValueError:
+        return ''
+
+
 def resolver_ip_cliente(request: HttpRequest) -> Tuple[str, str, bool]:
     """
-    Determina la dirección IP del cliente a través de la cadena de proxies inversos (Vercel -> Render -> Daphne/Django).
-    Solo confía en X-Forwarded-For si X-SGTP-Proxy-Secret coincide con settings.SGTP_PROXY_SECRET.
-    Calcula desde la derecha según settings.AUDITORIA_PROXY_HOPS (por defecto 2).
+    Determina la dirección IP real del cliente a través de la cadena de proxies inversos (Vercel -> Cloudflare/Render -> Daphne/Django).
+    Prioriza X-SGTP-Client-IP cuando X-SGTP-Proxy-Secret coincide con settings.SGTP_PROXY_SECRET;
+    en ausencia de X-SGTP-Client-IP válido, calcula desde la derecha en X-Forwarded-For según settings.AUDITORIA_PROXY_HOPS (por defecto 3).
     Retorna: (ip_resuelta, cadena_cruda, es_confiable)
     """
     remote_addr = request.META.get('REMOTE_ADDR', '127.0.0.1')
-    x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
-    cadena_cruda = x_forwarded_for.strip() if x_forwarded_for else ''
-    hops_configurados = getattr(settings, 'AUDITORIA_PROXY_HOPS', 2)
+    cadena_cruda = (request.META.get('HTTP_X_FORWARDED_FOR', '') or '').strip()
+    header_client_ip = (request.META.get('HTTP_X_SGTP_CLIENT_IP', '') or '').strip()
+    hops_configurados = max(1, int(getattr(settings, 'AUDITORIA_PROXY_HOPS', 3)))
+    proxy_secret = (getattr(settings, 'SGTP_PROXY_SECRET', '') or '').strip()
+    header_secret = (request.META.get('HTTP_X_SGTP_PROXY_SECRET', '') or '').strip()
 
-    if not cadena_cruda:
+    if not cadena_cruda and not header_client_ip:
         return remote_addr, remote_addr, True
 
-    proxy_secret = getattr(settings, 'SGTP_PROXY_SECRET', '') or ''
-    header_secret = request.META.get('HTTP_X_SGTP_PROXY_SECRET', '') or ''
-    if not proxy_secret or not secrets.compare_digest(header_secret, proxy_secret):
-        return remote_addr, cadena_cruda, False
+    proxy_autenticado = bool(proxy_secret) and secrets.compare_digest(header_secret, proxy_secret)
+    if not proxy_autenticado:
+        if (
+            getattr(settings, 'DEBUG', False)
+            and not proxy_secret
+            and remote_addr in ('127.0.0.1', '::1')
+            and not header_client_ip
+        ):
+            partes_xff = [p.strip() for p in cadena_cruda.split(',') if p.strip()]
+            if partes_xff and all(_normalizar_ip_valida(p) in ('127.0.0.1', '::1') for p in partes_xff):
+                return remote_addr, cadena_cruda or remote_addr, True
+        return remote_addr, cadena_cruda or header_client_ip, False
 
+    # Prioridad 1: IP autenticada enviada por el middleware confiable (Vercel)
+    ip_validada = _normalizar_ip_valida(header_client_ip)
+    if ip_validada:
+        return ip_validada, cadena_cruda or ip_validada, True
+
+    # Prioridad 2: Fallback por X-Forwarded-For contando hops desde la derecha
     partes = [p.strip() for p in cadena_cruda.split(',') if p.strip()]
     if not partes:
         return remote_addr, cadena_cruda, False

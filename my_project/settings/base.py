@@ -36,7 +36,7 @@ SECURE_HSTS_SECONDS = env.int('DJANGO_SECURE_HSTS_SECONDS', default=31536000 if 
 SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
 SECURE_CONTENT_TYPE_NOSNIFF = True
 
-SGTP_PROXY_SECRET = os.environ.get('SGTP_PROXY_SECRET', '')
+SGTP_PROXY_SECRET = env('SGTP_PROXY_SECRET', default='').strip()
 
 CORS_ALLOWED_ORIGINS = [
     o.strip()
@@ -345,7 +345,7 @@ AUDITLOG_ENABLED = env.bool('AUDITLOG_ENABLED', default=True)
 # ==============================================================================
 # 12. AUDITORÍA OPERACIONAL DE ACTIVIDAD (SGTP) & GEOLOCALIZACIÓN DB-IP
 # ==============================================================================
-AUDITORIA_PROXY_HOPS = env.int('AUDITORIA_PROXY_HOPS', default=2)
+AUDITORIA_PROXY_HOPS = env.int('AUDITORIA_PROXY_HOPS', default=3)
 AUDITORIA_RETENCION_DIAS = env.int('AUDITORIA_RETENCION_DIAS', default=365)
 AUDITORIA_REDES_CONFIABLES = env.list('AUDITORIA_REDES_CONFIABLES', default=[])
 GEOIP_DB_PATH = env('GEOIP_DB_PATH', default=str(BASE_DIR / 'geoip' / 'dbip-city-lite.mmdb'))
