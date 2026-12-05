@@ -33,7 +33,7 @@ from app.models.studies import (
 )
 from app.models.audit import AccionAuditoria, ResultadoAuditoria
 from app.core.image_validation import ImageValidationError, validar_bytes_imagen
-from app.core.permissions import IsAdmisionOrJefa, IsJefaRole, IsAdminRole
+from app.core.permissions import IsAdmisionOrJefa, IsAdminRole
 from app.services.audit_service import AuditService
 
 
@@ -226,7 +226,7 @@ class RetroalimentarOCRView(APIView):
                 {
                     "success": True,
                     "entrenamiento_omitido": True,
-                    "mensaje": "Modo entrenamiento deshabilitado por Jefatura; no se registraron cambios en el modelo OCR.",
+                    "mensaje": "Modo entrenamiento deshabilitado por Administración; no se registraron cambios en el modelo OCR.",
                 },
                 status=status.HTTP_200_OK,
             )
@@ -440,15 +440,15 @@ def _serializar_configuracion_ocr(cfg: CalibracionComparadorVisual) -> dict:
 class ConfiguracionOcrView(APIView):
     """
     Consulta y controla si el modo Entrenamiento / Por Recortes OCR está habilitado para Admisión.
-    - GET: Admisión, Box, Jefa o Admin.
-    - PATCH/PUT: exclusivo Jefa o Admin.
+    - GET: Admisión, Jefa o Admin.
+    - PATCH/PUT: exclusivo Admin.
     """
     parser_classes = [JSONParser]
 
     def get_permissions(self):
         if self.request.method in ('GET', 'HEAD', 'OPTIONS'):
             return [IsAuthenticated(), IsAdmisionOrJefa()]
-        return [IsAuthenticated(), IsJefaRole()]
+        return [IsAuthenticated(), IsAdminRole()]
 
     def get(self, request: Request) -> Response:
         cfg = _obtener_configuracion_ocr()
@@ -474,7 +474,7 @@ class ConfiguracionOcrView(APIView):
             accion=AccionAuditoria.OCR_CORREGIDO,
             usuario=request.user,
             resultado=ResultadoAuditoria.EXITO,
-            descripcion=f'Modo entrenamiento OCR {estado_txt} por Jefatura',
+            descripcion=f'Modo entrenamiento OCR {estado_txt} por Administración',
             entidad_tipo='CalibracionComparadorVisual',
             entidad_id=cfg.pk,
             metadata={

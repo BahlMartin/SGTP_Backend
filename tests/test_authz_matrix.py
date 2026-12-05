@@ -224,7 +224,7 @@ class AuthzMatrixAndBoxIdorTestCase(TestCase):
         self.assertEqual(self.client.delete(f'/app/patients/{self.paciente.pk}/').status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(self.client.patch(f'/app/patients/{self.paciente.pk}/', {'obra_social': 'OSDE'}, format='json').status_code, status.HTTP_200_OK)
 
-        # OCR: Box y Secretaria sin acceso; Admision no puede PATCH configuracion
+        # OCR: Box y Secretaria sin acceso; Admision y Jefa no pueden PATCH configuracion; Admin sí puede
         for rol_user in (self.box_a, self.secretaria):
             self._auth(rol_user)
             self.assertEqual(self.client.get('/app/ocr/patrones/').status_code, status.HTTP_403_FORBIDDEN)
@@ -237,6 +237,19 @@ class AuthzMatrixAndBoxIdorTestCase(TestCase):
         self.assertEqual(
             self.client.patch('/app/ocr/configuracion/', {'entrenamiento_habilitado': True}, format='json').status_code,
             status.HTTP_403_FORBIDDEN,
+        )
+
+        self._auth(self.jefa)
+        self.assertEqual(self.client.get('/app/ocr/configuracion/').status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.client.patch('/app/ocr/configuracion/', {'entrenamiento_habilitado': True}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self._auth(self.admin)
+        self.assertEqual(
+            self.client.patch('/app/ocr/configuracion/', {'entrenamiento_habilitado': True}, format='json').status_code,
+            status.HTTP_200_OK,
         )
 
         # Estudios: Secretaria 403; Box y Admision GET 200

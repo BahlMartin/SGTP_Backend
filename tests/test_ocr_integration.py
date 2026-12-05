@@ -2427,7 +2427,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertLess(len(resp_dedup.content), len(resp_full.content))
 
     def test_configuracion_ocr_bloqueo_entrenamiento_jefa_y_admision(self):
-        """Valida que el modo Entrenamiento arranque bloqueado, solo Jefa pueda habilitarlo y /retroalimentar/ lo respete."""
+        """Valida que el modo Entrenamiento arranque bloqueado, Jefa reciba 403, solo Admin pueda habilitarlo y /retroalimentar/ lo respete."""
         CalibracionComparadorVisual.objects.all().delete()
         client_admision = self._crear_cliente_ocr(email='adm_cfg@hospital.local', dni=99110095)
 
@@ -2457,10 +2457,11 @@ class OCRIntegrationTestCase(TestCase):
         )
         self.assertEqual(resp_retro_locked.status_code, status.HTTP_200_OK)
         self.assertTrue(resp_retro_locked.json().get('entrenamiento_omitido'))
+        self.assertIn('por Administración', resp_retro_locked.json().get('mensaje', ''))
         self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_lock)).count(), 0)
         self.assertEqual(EstudioAliasAprendido.objects.filter(texto_patron='hemolocktest').count(), 0)
 
-        # 4. Jefa habilita el modo entrenamiento y queda auditado; payload no booleano retorna 400 DATOS_INVALIDOS
+        # 4. Jefa puede consultar GET (200) pero NO modificar PATCH/PUT (403 Forbidden)
         jefa = Personal.objects.create_user(
             email='jefa_cfg@hospital.local',
             password='Password123!',
@@ -2472,7 +2473,37 @@ class OCRIntegrationTestCase(TestCase):
         client_jefa = APIClient()
         client_jefa.force_authenticate(user=jefa)
 
-        resp_invalid_str = client_jefa.patch(
+        resp_get_jefa = client_jefa.get('/app/ocr/configuracion/')
+        self.assertEqual(resp_get_jefa.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp_get_jefa.json()['entrenamiento_habilitado'])
+
+        resp_patch_jefa_forbidden = client_jefa.patch(
+            '/app/ocr/configuracion/',
+            {'entrenamiento_habilitado': True},
+            format='json',
+        )
+        self.assertEqual(resp_patch_jefa_forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        resp_put_jefa_forbidden = client_jefa.put(
+            '/app/ocr/configuracion/',
+            {'entrenamiento_habilitado': True},
+            format='json',
+        )
+        self.assertEqual(resp_put_jefa_forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 5. Admin habilita el modo entrenamiento y queda auditado; payload no booleano retorna 400 DATOS_INVALIDOS
+        admin = Personal.objects.create_user(
+            email='admin_cfg@hospital.local',
+            password='Password123!',
+            nombre='Carlos',
+            apellidos='Admin',
+            dni=99110097,
+            rol=RolPersonal.ADMIN,
+        )
+        client_admin = APIClient()
+        client_admin.force_authenticate(user=admin)
+
+        resp_invalid_str = client_admin.patch(
             '/app/ocr/configuracion/',
             {'entrenamiento_habilitado': 'true'},
             format='json',
@@ -2480,7 +2511,7 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual(resp_invalid_str.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(resp_invalid_str.json().get('error'), 'DATOS_INVALIDOS')
 
-        resp_invalid_missing = client_jefa.patch(
+        resp_invalid_missing = client_admin.patch(
             '/app/ocr/configuracion/',
             {},
             format='json',
@@ -2492,14 +2523,14 @@ class OCRIntegrationTestCase(TestCase):
         mock_layer_enable.group_send = AsyncMock()
         with patch('app.api.endpoints.ocr.get_channel_layer', return_value=mock_layer_enable):
             with self.captureOnCommitCallbacks(execute=True):
-                resp_patch_jefa = client_jefa.patch(
+                resp_patch_admin = client_admin.patch(
                     '/app/ocr/configuracion/',
                     {'entrenamiento_habilitado': True},
                     format='json',
                 )
                 mock_layer_enable.group_send.assert_not_awaited()
-        self.assertEqual(resp_patch_jefa.status_code, status.HTTP_200_OK)
-        self.assertTrue(resp_patch_jefa.json()['entrenamiento_habilitado'])
+        self.assertEqual(resp_patch_admin.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp_patch_admin.json()['entrenamiento_habilitado'])
         mock_layer_enable.group_send.assert_awaited_once_with(
             'sgtp_monitor_operativo',
             {
@@ -2514,8 +2545,9 @@ class OCRIntegrationTestCase(TestCase):
         audit = EventoAuditoria.objects.filter(accion=AccionAuditoria.OCR_CORREGIDO).order_by('-id').first()
         self.assertIsNotNone(audit)
         self.assertTrue(audit.metadata.get('entrenamiento_habilitado'))
+        self.assertIn('por Administración', audit.descripcion)
 
-        # 5. Ahora /retroalimentar/ sí persiste recortes y alias normalmente
+        # 6. Ahora /retroalimentar/ sí persiste recortes y alias normalmente
         resp_retro_ok = client_admision.post(
             '/app/ocr/retroalimentar/',
             {
@@ -2530,12 +2562,12 @@ class OCRIntegrationTestCase(TestCase):
         self.assertEqual(RecorteImagenEstudio.objects.filter(imagen_sha256=OCRIntegrationService.calcular_sha256_dataurl(crop_lock)).count(), 1)
         self.assertEqual(EstudioAliasAprendido.objects.filter(texto_patron='hemolocktest').count(), 1)
 
-        # 6. Jefa vuelve a bloquearlo vía PUT y también emite evento on_commit
+        # 7. Admin vuelve a bloquearlo vía PUT y también emite evento on_commit
         mock_layer_disable = MagicMock()
         mock_layer_disable.group_send = AsyncMock()
         with patch('app.api.endpoints.ocr.get_channel_layer', return_value=mock_layer_disable):
             with self.captureOnCommitCallbacks(execute=True):
-                resp_lock_again = client_jefa.put(
+                resp_lock_again = client_admin.put(
                     '/app/ocr/configuracion/',
                     {'entrenamiento_habilitado': False},
                     format='json',
