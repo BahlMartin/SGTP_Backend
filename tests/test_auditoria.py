@@ -71,25 +71,25 @@ class AuditoriaIntegrationTestCase(TestCase):
         with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
             req = self.rf.get(
                 '/app/auth/session/',
-                HTTP_X_FORWARDED_FOR='190.12.34.56, 76.76.21.21, 10.0.0.1',
+                HTTP_X_FORWARDED_FOR='186.128.221.182, 18.230.11.45, 172.71.147.63, 10.198.48.62',
                 HTTP_X_SGTP_PROXY_SECRET='test-proxy-secret',
             )
             ip, cadena, confiable = resolver_ip_cliente(req)
             self.assertTrue(confiable)
-            self.assertEqual(ip, '190.12.34.56')
-            self.assertIn('190.12.34.56', cadena)
+            self.assertEqual(ip, '186.128.221.182')
+            self.assertIn('186.128.221.182', cadena)
 
     def test_ip_cliente_sin_proxy_secret_ignora_xff(self):
         with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
             req = self.rf.get(
                 '/app/auth/session/',
                 REMOTE_ADDR='10.20.30.40',
-                HTTP_X_FORWARDED_FOR='190.12.34.56, 76.76.21.21, 10.0.0.1',
+                HTTP_X_FORWARDED_FOR='186.128.221.182, 18.230.11.45, 172.71.147.63, 10.198.48.62',
             )
             ip, cadena, confiable = resolver_ip_cliente(req)
             self.assertFalse(confiable)
             self.assertEqual(ip, '10.20.30.40')
-            self.assertIn('190.12.34.56', cadena)
+            self.assertIn('186.128.221.182', cadena)
 
     def test_ip_cliente_acceso_directo_local(self):
         req = self.rf.get('/app/auth/session/', REMOTE_ADDR='127.0.0.1')

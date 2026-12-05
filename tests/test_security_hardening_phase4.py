@@ -84,7 +84,7 @@ class SecurityHardeningPhase4Tests(TestCase):
             req_sin_secret = self.rf.get(
                 '/app/auth/session/',
                 REMOTE_ADDR='198.51.100.10',
-                HTTP_X_FORWARDED_FOR='1.2.3.4, 76.76.21.21, 10.0.0.1',
+                HTTP_X_FORWARDED_FOR='186.128.221.182, 18.230.11.45, 172.71.147.63, 10.198.48.62',
                 HTTP_X_SGTP_CLIENT_IP='203.0.113.9',
             )
             ip, _, confiable = resolver_ip_cliente(req_sin_secret)
@@ -94,17 +94,17 @@ class SecurityHardeningPhase4Tests(TestCase):
             req_con_secret = self.rf.get(
                 '/app/auth/session/',
                 REMOTE_ADDR='10.0.0.5',
-                HTTP_X_FORWARDED_FOR='1.2.3.4, 76.76.21.21, 10.0.0.1',
+                HTTP_X_FORWARDED_FOR='186.128.221.182, 18.230.11.45, 172.71.147.63, 10.198.48.62',
                 HTTP_X_SGTP_PROXY_SECRET='secreto-compartido',
             )
             ip_ok, _, confiable_ok = resolver_ip_cliente(req_con_secret)
-            self.assertEqual(ip_ok, '1.2.3.4')
+            self.assertEqual(ip_ok, '186.128.221.182')
             self.assertTrue(confiable_ok)
 
             req_con_client_ip = self.rf.get(
                 '/app/auth/session/',
                 REMOTE_ADDR='10.0.0.5',
-                HTTP_X_FORWARDED_FOR='1.2.3.4, 76.76.21.21, 10.0.0.1',
+                HTTP_X_FORWARDED_FOR='186.128.221.182, 18.230.11.45, 172.71.147.63, 10.198.48.62',
                 HTTP_X_SGTP_CLIENT_IP='203.0.113.9',
                 HTTP_X_SGTP_PROXY_SECRET='secreto-compartido',
             )
