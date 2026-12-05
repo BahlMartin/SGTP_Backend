@@ -29,15 +29,15 @@ def _normalizar_ip_valida(valor: str) -> str:
 
 def resolver_ip_cliente(request: HttpRequest) -> Tuple[str, str, bool]:
     """
-    Determina la dirección IP real del cliente a través de la cadena de proxies inversos (Vercel -> Cloudflare/Render -> Daphne/Django).
+    Determina la dirección IP real del cliente a través de la cadena de proxies inversos (Cliente -> Vercel -> Cloudflare -> Render LB -> Daphne).
     Prioriza X-SGTP-Client-IP cuando X-SGTP-Proxy-Secret coincide con settings.SGTP_PROXY_SECRET;
-    en ausencia de X-SGTP-Client-IP válido, calcula desde la derecha en X-Forwarded-For según settings.AUDITORIA_PROXY_HOPS (por defecto 3).
+    en ausencia de X-SGTP-Client-IP válido, calcula desde la derecha en X-Forwarded-For según settings.AUDITORIA_PROXY_HOPS (por defecto 4).
     Retorna: (ip_resuelta, cadena_cruda, es_confiable)
     """
     remote_addr = request.META.get('REMOTE_ADDR', '127.0.0.1')
     cadena_cruda = (request.META.get('HTTP_X_FORWARDED_FOR', '') or '').strip()
     header_client_ip = (request.META.get('HTTP_X_SGTP_CLIENT_IP', '') or '').strip()
-    hops_configurados = max(1, int(getattr(settings, 'AUDITORIA_PROXY_HOPS', 3)))
+    hops_configurados = max(1, int(getattr(settings, 'AUDITORIA_PROXY_HOPS', 4)))
     proxy_secret = (getattr(settings, 'SGTP_PROXY_SECRET', '') or '').strip()
     header_secret = (request.META.get('HTTP_X_SGTP_PROXY_SECRET', '') or '').strip()
 
