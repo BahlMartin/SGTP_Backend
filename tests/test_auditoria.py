@@ -76,7 +76,7 @@ class AuditoriaIntegrationTestCase(TestCase):
             )
             ip, cadena, confiable = resolver_ip_cliente(req)
             self.assertTrue(confiable)
-            self.assertEqual(ip, '76.76.21.21')
+            self.assertEqual(ip, '190.12.34.56')
             self.assertIn('190.12.34.56', cadena)
 
     def test_ip_cliente_sin_proxy_secret_ignora_xff(self):
@@ -107,6 +107,79 @@ class AuditoriaIntegrationTestCase(TestCase):
             ip, cadena, confiable = resolver_ip_cliente(req)
             self.assertEqual(ip, '190.12.34.56')
             self.assertFalse(confiable)
+
+    def test_ip_cliente_header_sgtp_con_secret_valido(self):
+        with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
+            req = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='10.0.0.5',
+                HTTP_X_FORWARDED_FOR='76.76.21.21, 10.0.0.1',
+                HTTP_X_SGTP_CLIENT_IP=' 181.45.200.11 ',
+                HTTP_X_SGTP_PROXY_SECRET='test-proxy-secret',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertTrue(confiable)
+            self.assertEqual(ip, '181.45.200.11')
+            self.assertEqual(cadena, '76.76.21.21, 10.0.0.1')
+
+    def test_ip_cliente_header_sgtp_sin_secret_rechaza_spoofing(self):
+        with self.settings(SGTP_PROXY_SECRET='test-proxy-secret'):
+            req = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='198.51.100.25',
+                HTTP_X_SGTP_CLIENT_IP='181.45.200.11',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertFalse(confiable)
+            self.assertEqual(ip, '198.51.100.25')
+            self.assertEqual(cadena, '181.45.200.11')
+
+    def test_ip_cliente_header_sgtp_invalido_usa_fallback_xff(self):
+        with self.settings(SGTP_PROXY_SECRET='test-proxy-secret', AUDITORIA_PROXY_HOPS=3):
+            req = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='10.0.0.5',
+                HTTP_X_FORWARDED_FOR='190.12.34.56, 76.76.21.21, 10.0.0.1',
+                HTTP_X_SGTP_CLIENT_IP='ip-invalida',
+                HTTP_X_SGTP_PROXY_SECRET='test-proxy-secret',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertTrue(confiable)
+            self.assertEqual(ip, '190.12.34.56')
+            self.assertEqual(cadena, '190.12.34.56, 76.76.21.21, 10.0.0.1')
+
+    def test_ip_cliente_debug_true_loopback_sin_secret_es_confiable(self):
+        with self.settings(DEBUG=True, SGTP_PROXY_SECRET=''):
+            req = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='127.0.0.1',
+                HTTP_X_FORWARDED_FOR='127.0.0.1, ::1',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertTrue(confiable)
+            self.assertEqual(ip, '127.0.0.1')
+            self.assertEqual(cadena, '127.0.0.1, ::1')
+
+            req_spoof = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='127.0.0.1',
+                HTTP_X_FORWARDED_FOR='190.12.34.56, 127.0.0.1',
+            )
+            ip_s, _, confiable_s = resolver_ip_cliente(req_spoof)
+            self.assertFalse(confiable_s)
+            self.assertEqual(ip_s, '127.0.0.1')
+
+    def test_ip_cliente_debug_false_loopback_sin_secret_no_confiable(self):
+        with self.settings(DEBUG=False, SGTP_PROXY_SECRET=''):
+            req = self.rf.get(
+                '/app/auth/session/',
+                REMOTE_ADDR='127.0.0.1',
+                HTTP_X_FORWARDED_FOR='127.0.0.1',
+            )
+            ip, cadena, confiable = resolver_ip_cliente(req)
+            self.assertFalse(confiable)
+            self.assertEqual(ip, '127.0.0.1')
+            self.assertEqual(cadena, '127.0.0.1')
 
     def test_sintesis_dispositivo_user_agent(self):
         ua_chrome_win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
